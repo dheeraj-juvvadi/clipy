@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { transcribe } from "../src/index.js";
 import { transcribeAssemblyAI } from "../src/providers/assemblyai.js";
+import type { AudioInput } from "../src/providers/common.js";
 import { transcribeDeepgram } from "../src/providers/deepgram.js";
 import { transcribeElevenLabs } from "../src/providers/elevenlabs.js";
 import { transcribeGemini } from "../src/providers/gemini.js";
@@ -118,6 +119,88 @@ describe("openai-compatible", () => {
     const r = await transcribe(media, { kind: "openai-compatible", baseUrl: server.url, apiKey: KEY, model: "whisper-large-v3-turbo" }, { onProgress: (p) => stages.add(p.stage) });
     expect(r).toEqual({ segments: [{ startMs: 0, endMs: 1000, text: "ok" }], engine: "openai-compatible:whisper-large-v3-turbo", language: "en", gaps: [] });
     expect([...stages]).toEqual(["extract", "transcribe"]);
+  });
+});
+
+describe("hosted pieces", () => {
+  function run(input: AudioInput) {
+    return transcribeOpenAICompatible(input, { baseUrl: server!.url, apiKey: KEY, model: "m" }, { maxUploadBytes: 44 + 3 * 32000 });
+  }
+
+  it.each([500, 400, 402, 429])("keeps the surrounding segments when one upload returns HTTP %i", async (status) => {
+    // Cut into 1.5, 2 and 3 seconds. Even if the HTTP layer retries, the same audio fails.
+    const input = await audioInput(6.5, [{ startSec: 1.4, endSec: 1.6 }]);
+    server = await fakeServer(async (req, res) => {
+      const file = (await formData(req)).get("file") as File;
+      const seconds = wavSeconds(Buffer.from(await file.arrayBuffer()));
+      if (seconds === 2) {
+        res.setHeader("retry-after", "0");
+        return json(res, { error: SECRET_TEXT }, status);
+      }
+      json(res, seconds === 3 ? { text: "last", language: "fr" } : { text: "first", language: "" });
+    });
+    const result = await run(input);
+    expect(result.segments).toEqual([
+      { startMs: 0, endMs: 1500, text: "first" },
+      { startMs: 3500, endMs: 6500, text: "last" },
+    ]);
+    expect(result.gaps).toEqual([{ startMs: 1500, endMs: 3500, reason: expect.stringContaining(`could not transcribe this part (HTTP ${status})`) }]);
+    expect(result.gaps[0].reason).not.toContain(SECRET_TEXT);
+    expect(result.language).toBe("fr");
+    expect(input.progress).toEqual([1 / 3, 2 / 3, 1]);
+  });
+
+  it.each([401, 403, 404, 413])("stops on HTTP %i even after a successful upload", async (status) => {
+    server = await fakeServer((_req, res) => json(res, { text: "ok" }, server!.requests.length === 2 ? status : 200));
+    await expectSafeError(run(await audioInput(6)), "openai-compatible", status);
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it.each([0, 2])("throws the first provider error when every upload fails (%i silent seconds)", async (silentSec) => {
+    const input = await audioInput(6);
+    input.quiet = async () => true;
+    input.noSpeech = async () => [{ startSec: 0, endSec: silentSec }];
+    server = await fakeServer((_req, res) => json(res, {}, server!.requests.length === 1 ? 502 : 500));
+    await expectSafeError(run(input), "openai-compatible", 502);
+    expect(server.requests).toHaveLength(silentSec ? 2 : 3);
+  });
+
+  it("keeps failed and silent gaps in order when the only valid answer contains no words", async () => {
+    const input = await audioInput(6);
+    input.quiet = async () => true;
+    input.noSpeech = async () => [{ startSec: 2, endSec: 4 }];
+    server = await fakeServer((_req, res) => json(res, { segments: [] }, server!.requests.length === 1 ? 500 : 200));
+    const result = await run(input);
+    expect(result.segments).toEqual([]);
+    expect(result.gaps).toEqual([
+      { startMs: 0, endMs: 2000, reason: "openai-compatible could not transcribe this part (HTTP 500)" },
+      { startMs: 2000, endMs: 4000, reason: "no speech detected" },
+    ]);
+    expect(server.requests).toHaveLength(2);
+    expect(input.progress).toEqual([1 / 3, 2 / 3, 1]);
+  });
+
+  it("completes an entirely skipped recording without uploading it", async () => {
+    const input = await audioInput(6);
+    input.quiet = async () => true;
+    input.noSpeech = async () => [{ startSec: 0, endSec: 6 }];
+    server = await fakeServer((_req, res) => json(res, {}, 500));
+    const result = await run(input);
+    expect(result.gaps.map((g) => g.reason)).toEqual(Array(3).fill("no speech detected"));
+    expect(server.requests).toHaveLength(0);
+    expect(input.progress.at(-1)).toBe(1);
+  });
+
+  it("rejects with AbortError if cancelled during the second upload", async () => {
+    const ac = new AbortController();
+    const input = await audioInput(6);
+    server = await fakeServer((_req, res) => {
+      if (server!.requests.length === 2) ac.abort(new Error("stop recording"));
+      json(res, { text: "ok" });
+    });
+    await expect(run({ ...input, signal: ac.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.requests).toHaveLength(2);
+    expect(input.progress).toEqual([1 / 3]);
   });
 });
 
@@ -336,6 +419,29 @@ describe("gemini", () => {
     expect(err).toBeInstanceOf(ProviderError);
     expect((err as Error).message).toMatch(/gemini.*did not match/);
     expect((err as Error).message).not.toContain(SECRET_TEXT);
+  });
+
+  it.each([
+    ["cut-off answer", "the answer was cut off"],
+    ["wrong transcript shape", "the answer did not match the transcript format"],
+    ["lost connection", "network error"],
+  ])("keeps the other hosted pieces after a %s", async (failure, reason) => {
+    server = await fakeServer((_req, res) => {
+      const piece = server!.requests.length;
+      if (piece !== 2) return json(res, reply({ segments: [{ start: 0, end: 1, text: `piece ${piece}` }] }));
+      if (failure === "lost connection") return void res.destroy();
+      if (failure === "wrong transcript shape") return json(res, reply({ words: [SECRET_TEXT] }));
+      res.writeHead(200, { "content-length": 1024, connection: "close" });
+      res.end('{"candidates":');
+    });
+    const result = await transcribeGemini(await audioInput(6), { apiKey: KEY, baseUrl: server.url }, { targetSec: 2, maxSec: 3 });
+    expect(result.segments).toEqual([
+      { startMs: 0, endMs: 1000, text: "piece 1" },
+      { startMs: 4000, endMs: 5000, text: "piece 3" },
+    ]);
+    expect(result.gaps).toEqual([{ startMs: 2000, endMs: 4000, reason: expect.stringContaining(reason) }]);
+    expect(result.gaps[0].reason).not.toContain(SECRET_TEXT);
+    expect(server.requests).toHaveLength(3);
   });
 
   it("reports HTTP errors safely", async () => {

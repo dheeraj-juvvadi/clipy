@@ -7,21 +7,26 @@
 export class ProviderError extends Error {
   readonly provider: string;
   readonly status?: number;
+  /** Safe text for a missing piece. Absent when the whole recording must stop. */
+  readonly pieceGapReason?: string;
   constructor(provider: string, status?: number, detail?: string) {
-    let msg: string;
+    let reason: string;
     if (status === undefined) {
-      msg = `${provider} transcription failed: ${detail ?? "the provider could not be reached"}`;
+      reason = `: ${detail ?? "the provider could not be reached"}`;
     } else {
-      msg = `${provider} transcription failed (HTTP ${status})`;
-      if (status === 401 || status === 403) msg += ": check the API key";
-      else if (status === 413) msg += ": the audio is too large for this provider";
-      else if (status === 429) msg += ": rate limited, try again later";
-      else if (detail) msg += `: ${detail}`;
+      reason = ` (HTTP ${status})`;
+      if (status === 401 || status === 403) reason += ": check the API key";
+      else if (status === 413) reason += ": the audio is too large for this provider";
+      else if (status === 429) reason += ": rate limited, try again later";
+      else if (detail) reason += `: ${detail}`;
     }
-    super(msg);
+    super(`${provider} transcription failed${reason}`);
     this.name = "ProviderError";
     this.provider = provider;
     this.status = status;
+    if (status !== 401 && status !== 403 && status !== 404 && status !== 413) {
+      this.pieceGapReason = `${provider} could not transcribe this part${reason}`;
+    }
   }
 }
 
