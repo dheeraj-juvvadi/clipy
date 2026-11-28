@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { BYTES_PER_SECOND, detectSilences, measureMeanVolume, readWavSlice, silenceThresholds, throwIfAborted, type WavInfo } from "../audio.js";
 import { mergePieces, planChunks, speechSecIn, trimToSpeech, type ChunkPlan, type RelativeSegment, type SilenceSpan } from "../chunking.js";
 import type { TranscriptGap, TranscriptSegment } from "../types.js";
+import { ProviderError } from "./http.js";
 
 /** What every engine is handed: the extracted 16 kHz mono WAV and a way to find its silences. */
 export interface AudioInput {
@@ -108,8 +109,8 @@ export function pieceGap(p: ChunkPlan, reason: string): TranscriptGap {
 
 /**
  * Send the audio to a provider in pieces small enough for its upload limit,
- * cut in silences, one piece at a time, and merge the results. A piece with
- * no speech at all is not sent and is reported as a gap.
+ * cut in silences, one piece at a time, and merge the results. Skipped and
+ * failed pieces are gaps. If every upload fails, surface the first error.
  */
 export async function runInPieces(
   input: AudioInput,
@@ -122,6 +123,7 @@ export async function runInPieces(
   const skip = await piecesWithoutSpeech(input, plan, "invents");
   const pieces: Array<{ plan: (typeof plan)[number]; segments: RelativeSegment[] }> = [];
   const gaps: TranscriptGap[] = [];
+  let firstError: ProviderError | undefined;
   let language: string | undefined;
   for (const [i, p] of plan.entries()) {
     throwIfAborted(input.signal);
@@ -132,11 +134,20 @@ export async function runInPieces(
     }
     const wav =
       plan.length === 1 ? await readFile(input.wavPath) : await readWavSlice(input.wavPath, input.info, p.extractStartSec, p.extractDurSec);
-    const out = await run(wav, p.extractDurSec);
-    language ??= out.language;
-    pieces.push({ plan: p, segments: out.segments });
+    try {
+      const out = await run(wav, p.extractDurSec);
+      language ||= out.language;
+      pieces.push({ plan: p, segments: out.segments });
+    } catch (err) {
+      throwIfAborted(input.signal);
+      if (!(err instanceof ProviderError) || !err.pieceGapReason) throw err;
+      firstError ??= err;
+      gaps.push(pieceGap(p, err.pieceGapReason));
+    }
     input.onProgress?.((i + 1) / plan.length);
   }
+  throwIfAborted(input.signal);
+  if (firstError && pieces.length === 0) throw firstError;
   return { segments: mergePieces(pieces), language, gaps };
 }
 
