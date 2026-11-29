@@ -42,6 +42,8 @@ interface ProviderScope {
   provider: ModelProvider | null;
   /** Model answers `chatJSON` returned in this scope. */
   answers: number;
+  /** This provider asked for json_schema during the current plan. */
+  useObjectSchema: boolean;
 }
 
 const providerScope = new AsyncLocalStorage<ProviderScope>();
@@ -64,7 +66,7 @@ export async function runWithModelProvider<T>(
   provider: ModelProvider | null,
   fn: () => Promise<T>,
 ): Promise<{ result: T; modelAnswers: number }> {
-  const scope: ProviderScope = { provider, answers: 0 };
+  const scope: ProviderScope = { provider, answers: 0, useObjectSchema: false };
   const result = await providerScope.run(scope, fn);
   return { result, modelAnswers: scope.answers };
 }
@@ -113,7 +115,9 @@ export async function chatJSON<T = unknown>(opts: ChatOptions): Promise<{ parsed
     // Rules only. The planner's schema accepts an empty list.
     return { parsed: { moments: [] } as T, raw: { text: "" } };
   }
-  const res = await fetch(`${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+  // Both requests must carry the same transcript and credentials to the same endpoint.
+  const url = `${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const init = {
     method: "POST",
     redirect: "error",
     signal: opts.signal,
@@ -122,16 +126,31 @@ export async function chatJSON<T = unknown>(opts: ChatOptions): Promise<{ parsed
       ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...provider.headers,
     },
+  } satisfies RequestInit;
+  const payload = {
+    model: provider.model,
+    messages: opts.messages.map((message) => ({ ...message })),
+    temperature: opts.temperature,
+    max_tokens: opts.maxTokens,
+  };
+  const send = (useSchema: boolean) => fetch(url, {
+    ...init,
     body: JSON.stringify({
-      model: provider.model,
-      messages: opts.messages,
-      temperature: opts.temperature,
-      max_tokens: opts.maxTokens,
-      response_format: { type: "json_object" },
+      ...payload,
+      response_format: useSchema
+        ? { type: "json_schema", json_schema: { name: "json_object", schema: { type: "object" } } }
+        : { type: "json_object" },
     }),
   });
+  const useSchema = scope.useObjectSchema;
+  let res = await send(useSchema);
+  if (!useSchema && res.status === 400 && await offersObjectSchema(res, init.signal)) {
+    scope.useObjectSchema = true;
+    res = await send(true);
+  }
   if (!res.ok) {
     // The body can echo the transcript, so it is not included in the message.
+    await res.body?.cancel().catch(() => undefined);
     throw new LLMError({
       message: `Model provider returned HTTP ${res.status}`,
       transient: res.status === 408 || res.status === 429 || res.status >= 500,
@@ -167,6 +186,18 @@ export async function chatJSON<T = unknown>(opts: ChatOptions): Promise<{ parsed
   }
   scope.answers += 1;
   return { parsed, raw: { text } };
+}
+
+/** LM Studio names the rejected field and the supported format in its 400 diagnostic. */
+async function offersObjectSchema(res: Response, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const body = JSON.parse(await readCapped(res, 4096));
+    const message = typeof body?.error === "string" ? body.error : body?.error?.message;
+    return typeof message === "string" && message.includes("response_format") && message.includes("json_schema");
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
 }
 
 /** Largest chat completion read into memory; a moment list is a few KB. */

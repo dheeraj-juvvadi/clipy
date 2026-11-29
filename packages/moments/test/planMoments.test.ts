@@ -11,7 +11,7 @@ import {
   planMoments,
   type LocalMomentInput,
 } from "../src/index.js";
-import { MAX_COMPLETION_BYTES } from "../src/llm.js";
+import { chatJSON, MAX_COMPLETION_BYTES, withModelProvider } from "../src/llm.js";
 import { localPlannerRetry } from "../src/generated/localMomentPlan.js";
 import { detectAnnotationSpans, detectFlareSpans } from "../src/generated/keyMomentsCursorContext.js";
 
@@ -52,14 +52,24 @@ afterEach(() => {
  * `failFirst` answers the first request with a 503, so the planner waits and
  * retries: the retry reads the provider again after other calls have run.
  */
-async function fakeProvider(reply: unknown, opts: { failFirst?: boolean } = {}) {
+async function fakeProvider(reply: unknown, opts: {
+  failFirst?: boolean;
+  badRequest?: (body: Record<string, unknown>) => string | { message: string } | undefined;
+} = {}) {
   const seen: { auth?: string; body?: Record<string, unknown>; requests: number } = { requests: 0 };
   const server = createServer(async (req: IncomingMessage, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     seen.requests += 1;
     seen.auth = req.headers.authorization;
-    seen.body = JSON.parse(raw);
+    const body: Record<string, unknown> = JSON.parse(raw);
+    seen.body = body;
+    const error = opts.badRequest?.(body);
+    if (error) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error }));
+      return;
+    }
     if (opts.failFirst && seen.requests === 1) {
       res.statusCode = 503;
       res.end("{}");
@@ -100,11 +110,83 @@ describe("planMoments with an OpenAI-compatible provider", () => {
     expect(planner).toBe("rules+model");
     expect(seen.auth).toBe("Bearer test-key");
     expect(seen.body?.model).toBe("test/model");
+    expect(seen.body?.response_format).toEqual({ type: "json_object" });
+    expect(seen.requests).toBe(1);
 
     const moments = v2(plan);
     const spoken = moments.filter((m) => m.source === "spoken" || m.source === "fused" || m.source === "hover");
     expect(spoken.map((m) => m.timestamp_ms)).toEqual(expect.arrayContaining([10_120, 15_190, 25_130]));
     expect(moments.find((m) => m.source === "flare")).toBeDefined();
+  });
+
+  // The error returned by LM Studio 0.4.21 when asked for json_object.
+  const formatError = "'response_format.type' must be 'json_schema' or 'text'";
+
+  it("uses an object schema when the provider rejects json_object", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const { baseUrl, seen } = await fakeProvider({ moments: fixture.llmMoments }, {
+      badRequest: (body) => {
+        bodies.push(body);
+        return (body.response_format as { type: string }).type === "json_object" ? formatError : undefined;
+      },
+    });
+    const { plan, planner } = await planMoments(payload(), {
+      provider: { baseUrl, apiKey: "test-key", model: "test/model" },
+    });
+    expect(planner).toBe("rules+model");
+    expect(v2(plan).some((moment) => moment.timestamp_ms === 10_120)).toBe(true);
+    expect(seen.auth).toBe("Bearer test-key");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].response_format).toEqual({ type: "json_object" });
+    expect(bodies[1]).toEqual({
+      ...bodies[0],
+      response_format: { type: "json_schema", json_schema: { name: "json_object", schema: { type: "object" } } },
+    });
+  });
+
+  it.each([
+    { name: "unrelated error", message: "unknown model", requests: 1 },
+    { name: "schema also rejected", message: formatError, requests: 2 },
+    { name: "oversize diagnostic", message: formatError + " ".repeat(8192), requests: 1 },
+  ])("keeps a 400 final for $name", async ({ message, requests }) => {
+    const { baseUrl, seen } = await fakeProvider({}, { badRequest: () => message });
+    await expect(planMoments(payload(), { provider: { baseUrl, model: "test" } })).rejects.toMatchObject({
+      message: "Model provider returned HTTP 400", upstreamStatus: 400, transient: false,
+    });
+    expect(seen.requests).toBe(requests);
+  });
+
+  it("remembers the alternative format only in the current provider scope", async () => {
+    const formats: string[] = [];
+    const { baseUrl } = await fakeProvider({ moments: [] }, {
+      badRequest: (body) => {
+        const { type } = body.response_format as { type: string };
+        formats.push(type);
+        if (type === "json_object") return { message: formatError };
+      },
+    });
+    const provider = { baseUrl, model: "test" };
+    const ask = () => chatJSON({ messages: [] });
+    await withModelProvider(provider, async () => {
+      await ask();
+      await ask();
+    });
+    await withModelProvider(provider, ask);
+    expect(formats).toEqual(["json_object", "json_schema", "json_schema", "json_object", "json_schema"]);
+  });
+
+  it("cancels the request using the alternative format", async () => {
+    const controller = new AbortController();
+    const { baseUrl, seen } = await fakeProvider({ moments: [] }, {
+      badRequest: (body) => {
+        if ((body.response_format as { type: string }).type === "json_object") return formatError;
+        controller.abort();
+      },
+    });
+    await expect(planMoments(payload(), {
+      provider: { baseUrl, model: "test" }, signal: controller.signal, onModelFailure: "rules",
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(seen.requests).toBe(2);
   });
 
   it("reports rules only when the model is never asked (empty transcript)", async () => {

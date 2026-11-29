@@ -86,7 +86,10 @@ of `packages/config/src/presets.ts`:
 The request is `POST {base}/chat/completions` with the TypeScript system
 prompt (`SYSTEM_PROMPT`), the user payload `{durationMs, transcript,
 cursorContext}`, `temperature: 0`, `max_tokens: 4096` and
-`response_format: {"type":"json_object"}`. A code-fenced answer is accepted.
+`response_format: {"type":"json_object"}`. If HTTP 400 names `response_format`
+and offers `json_schema` (LM Studio), the client sends the same request with
+a schema for a JSON object. This second request shares the attempt's deadline.
+Later attempts in the same plan use that schema. A code-fenced answer is accepted.
 Each attempt has 45 s (including reading the answer); there are 3 attempts,
 1 s and then 3 s apart, on network errors, timeouts, 408, 429, 5xx, an empty or
 unparseable completion, and output that fails validation. Other 4xx answers

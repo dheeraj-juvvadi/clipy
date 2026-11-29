@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::Value;
@@ -365,11 +365,24 @@ fn user_content(input: &Input, cursor_context: &Json) -> String {
         .to_json_string()
 }
 
-fn request_body(model: &str, content: &str) -> String {
+fn request_body(model: &str, content: &str, use_schema: bool) -> String {
     let message = |role: &str, text: &str| {
         Json::obj()
             .with("role", Json::Str(role.into()))
             .with("content", Json::Str(text.into()))
+    };
+    let format = if use_schema {
+        let schema = Json::obj()
+            .with("name", Json::Str("json_object".into()))
+            .with(
+                "schema",
+                Json::obj().with("type", Json::Str("object".into())),
+            );
+        Json::obj()
+            .with("type", Json::Str("json_schema".into()))
+            .with("json_schema", schema)
+    } else {
+        Json::obj().with("type", Json::Str("json_object".into()))
     };
     Json::obj()
         .with("model", Json::Str(model.into()))
@@ -382,10 +395,7 @@ fn request_body(model: &str, content: &str) -> String {
         )
         .with("temperature", Json::Num(0.0))
         .with("max_tokens", Json::Num(4096.0))
-        .with(
-            "response_format",
-            Json::obj().with("type", Json::Str("json_object".into())),
-        )
+        .with("response_format", format)
         .to_json_string()
 }
 
@@ -423,18 +433,18 @@ async fn spoken_cues(
     }
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     let headers = headers(config)?;
-    let body = request_body(&config.model, content);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| PlannerError::InvalidConfig("could not start an HTTP client".into()))?;
     let mut attempt = 1;
+    let mut use_schema = false;
     loop {
-        let result = match one_attempt(&client, &url, &headers, &body, config.attempt_timeout).await
-        {
-            Ok(value) => parse_spoken_cues(&value, duration_ms),
-            Err(e) => Err(e),
-        };
+        let result =
+            match one_attempt(&client, &url, &headers, config, content, &mut use_schema).await {
+                Ok(value) => parse_spoken_cues(&value, duration_ms),
+                Err(e) => Err(e),
+            };
         match result {
             Ok(cues) => return Ok(cues),
             Err(error) => {
@@ -475,41 +485,42 @@ async fn one_attempt(
     client: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
-    body: &str,
-    timeout: Duration,
+    config: &ProviderConfig,
+    content: &str,
+    use_schema: &mut bool,
 ) -> Result<Value, PlannerError> {
-    let mut response = client
-        .post(url)
-        .headers(headers.clone())
-        .timeout(timeout)
-        .body(body.to_string())
-        .send()
+    let send = |schema, timeout| {
+        client
+            .post(url)
+            .headers(headers.clone())
+            .timeout(timeout)
+            .body(request_body(&config.model, content, schema))
+            .send()
+    };
+    let started = Instant::now();
+    let mut response = send(*use_schema, config.attempt_timeout)
         .await
         .map_err(|e| network_error(&e))?;
+    if !*use_schema && response.status() == 400 && offers_object_schema(&mut response).await? {
+        *use_schema = true;
+        let remaining = config
+            .attempt_timeout
+            .checked_sub(started.elapsed())
+            .ok_or(PlannerError::Timeout)?;
+        response = send(true, remaining).await.map_err(|e| network_error(&e))?;
+    }
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         return Err(PlannerError::Redirect { status });
     }
     if !response.status().is_success() {
-        // The body can echo the transcript, so it is not read.
+        // The body can echo the transcript, so it is not included in the error.
         return Err(PlannerError::Http {
             status,
             transient: status == 408 || status == 429 || status >= 500,
         });
     }
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_COMPLETION_BYTES as u64)
-    {
-        return Err(PlannerError::TooLarge { status });
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| network_error(&e))? {
-        if bytes.len() + chunk.len() > MAX_COMPLETION_BYTES {
-            return Err(PlannerError::TooLarge { status });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = read_capped(&mut response, MAX_COMPLETION_BYTES).await?;
     let text = String::from_utf8_lossy(&bytes);
     let completion: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let content = &completion["choices"][0]["message"]["content"];
@@ -523,6 +534,37 @@ async fn one_attempt(
         _ => return Err(PlannerError::Unparseable { status }),
     };
     serde_json::from_str(strip_code_fence(text)).map_err(|_| PlannerError::Unparseable { status })
+}
+
+/// LM Studio names the rejected field and the supported format in its 400 diagnostic.
+async fn offers_object_schema(response: &mut reqwest::Response) -> Result<bool, PlannerError> {
+    let bytes = match read_capped(response, 4096).await {
+        Ok(bytes) => bytes,
+        Err(PlannerError::Timeout) => return Err(PlannerError::Timeout),
+        Err(_) => return Ok(false),
+    };
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let error = &body["error"];
+    let message = error.as_str().or_else(|| error["message"].as_str());
+    Ok(message.is_some_and(|s| s.contains("response_format") && s.contains("json_schema")))
+}
+
+async fn read_capped(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, PlannerError> {
+    let status = response.status().as_u16();
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(PlannerError::TooLarge { status });
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| network_error(&e))? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(PlannerError::TooLarge { status });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// The JSON inside a ```json fence, or the text itself.
