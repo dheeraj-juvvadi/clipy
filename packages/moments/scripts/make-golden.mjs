@@ -467,6 +467,35 @@ const cases = [];
   });
 }
 
+// 14. Scroll bursts in the model's cursor context. Scrolls alone do not pick a frame.
+{
+  const interactions = [
+    // Deliberately out of order. The 100 ms sample anchors a burst spanning
+    // two consecutive 900 ms gaps. Its summed deltas (4, 4) tie.
+    { kind: "scroll", time_ms: 1000, x: 720, y: 450, delta_x: -4, delta_y: 2 },
+    { kind: "scroll", time_ms: 100, x: 360, y: 225, delta_x: 6, delta_y: 0 },
+    { kind: "scroll", time_ms: 1900, x: 720, y: 450, delta_x: 2, delta_y: 2 },
+    // Outside the capture: cannot bridge the 901 ms gap to the next visible scroll.
+    { kind: "scroll", time_ms: 2300, x: 1500, y: 450, delta_y: 100 },
+    { kind: "scroll", time_ms: 2801, x: 1080, y: 675, delta_x: -8, delta_y: 1 },
+    // Reversing leaves half a unit on both axes. A full unit still has a direction.
+    { kind: "scroll", time_ms: 3800, x: 720, y: 450, delta_x: 8, delta_y: 4 },
+    { kind: "scroll", time_ms: 3900, x: 720, y: 450, delta_x: -7.5, delta_y: -3.5 },
+    { kind: "scroll", time_ms: 4801, delta_x: 1 },
+  ];
+  cases.push({
+    name: "scroll-bursts",
+    description: "Scroll bursts keep the first position and use the net direction. Only in-picture or unlocated scrolls can bridge a 900 ms gap.",
+    input: input({
+      durationMs: 5000,
+      interactions,
+      transcript: [{ startMs: 2800, endMs: 3400, text: "This column is clipped." }],
+      capture: SCREEN,
+    }),
+    cues: [{ timestamp_ms: 2800, reason: "The speaker points out the clipped column." }],
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Running.
 
