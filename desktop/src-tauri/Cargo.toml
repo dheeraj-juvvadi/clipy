@@ -181,6 +181,10 @@ features = [
 windows-capture = "1.4"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    # Current-user security descriptors for the agent pipe and discovery file.
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
     "Win32_Graphics_Gdi",
     # DWMWA_CLOAKED: the window picker skips windows the compositor hides.
     "Win32_Graphics_Dwm",
