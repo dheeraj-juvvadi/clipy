@@ -108,8 +108,8 @@ jobs:
           # the engine's build script would download an unchecked archive.
           (cd src-tauri/crates/clipy-local-stt && cargo test --locked --no-default-features)
 
-      - name: Packaging tests
-        run: node --test scripts/desktop-packaging.test.mjs scripts/speech-permissions.test.mjs
+      - name: Desktop script tests
+        run: node --test scripts/*.test.mjs
 
   desktop-windows:
     name: Clipy Local (Windows compile)

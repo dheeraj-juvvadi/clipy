@@ -21,6 +21,7 @@ import {
   type WebcamSizeDto,
   type WindowCaptureModeDto,
 } from "../../lib/bridge";
+import { useDesktopT } from "../../lib/messages";
 import { formatHotkey } from "../../lib/hotkey";
 import { showWhatsNewWindow } from "../../lib/whatsNew";
 import { deviceName, isWindows } from "../../lib/platform";
@@ -109,6 +110,7 @@ const LOCAL_RETENTION_DAYS = 14;
 
 export function SettingsSheet(p: SettingsSheetProps) {
   const t = useTranslations("desktop.settings");
+  const local = useDesktopT("local");
   const language = useLanguageChoice();
   const [tab, setTab] = useState<SettingsTab>(p.initialTab ?? "enhance");
   const [loginItem, setLoginItem] = useState<LoginItemStatus | null>(null);
@@ -518,7 +520,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               </span>
               <p className="text-[12px] leading-snug text-ink-secondary">
                 {LOCAL_EDITION
-                  ? `Local recordings and their AREC context stay in Clipy's folder on this ${deviceName} and clear after ${LOCAL_RETENTION_DAYS} days unless kept.`
+                  ? local("retention", { app: "Clipy", device: deviceName, days: LOCAL_RETENTION_DAYS })
                   : t("localInfo", { device: deviceName, days: LOCAL_RETENTION_DAYS })}
                 {!LOCAL_EDITION && isWindows && ` ${t("localInfoWindows")}`}
               </p>

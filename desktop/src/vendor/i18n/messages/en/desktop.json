@@ -115,6 +115,13 @@
       "recording": "Recording on this {device}"
     },
     "preparing": "Preparing recording…",
+    "size": {
+      "kb": "{size} KB",
+      "mb": "{size} MB",
+      "gb": "{size} GB"
+    },
+    "datedExpiry": "{date} · {expiry}",
+    "retention": "Local recordings and their AREC context stay in {app}'s folder on this {device} and clear after {days, plural, one {# day} other {# days}} unless kept.",
     "pathCopied": "Path copied",
     "copyArecPath": "Copy AREC path",
     "open": "Open",

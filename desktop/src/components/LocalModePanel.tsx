@@ -23,8 +23,11 @@ const RETENTION_DAYS = 14;
 
 type LocalT = ReturnType<typeof useTranslations<"desktop.local">>;
 
-const formatBytes = (bytes: number) =>
-  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+export function formatBytes(t: LocalT, bytes: number): string {
+  if (bytes >= 1e9) return t("size.gb", { size: (bytes / 1e9).toFixed(1) });
+  if (bytes >= 1e6) return t("size.mb", { size: Math.round(bytes / 1e6) });
+  return t("size.kb", { size: Math.max(1, Math.round(bytes / 1e3)) });
+}
 
 // Days rather than a date: the question a viewer has is "how long have I got",
 // and a recording made minutes ago should not read as clearing "on the 28th".
@@ -110,11 +113,13 @@ export default function LocalModePanel({ signedIn, listAll = false }: { signedIn
     <div key={row.id} className="border-t border-subtle pt-2 first:border-t-0 first:pt-0">
       <div className="flex items-center justify-between gap-2">
         <p role="status">{row.stage === "ready" ? t("status.ready") : row.arec_path ? t("status.saved", { device: deviceName }) : row.stage === "failed" ? t("status.failed") : t("status.recording", { device: deviceName })}</p>
-        <p className="shrink-0 text-ink-secondary">{formatBytes(row.bytes)}</p>
+        <p className="shrink-0 text-ink-secondary">{formatBytes(t, row.bytes)}</p>
       </div>
       <p className="text-ink-secondary">
-        {showAll && row.updated_at_ms && `${format.dateTime(new Date(row.updated_at_ms), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · `}
-        {formatExpiry(t, row)}
+        {showAll && row.updated_at_ms ? t("datedExpiry", {
+          date: format.dateTime(new Date(row.updated_at_ms), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+          expiry: formatExpiry(t, row) ?? "",
+        }) : formatExpiry(t, row)}
       </p>
       {row.stage !== "ready" && <p className="mt-1 text-ink-secondary">{row.stage === "failed" ? row.message : t("preparing")}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-3">
@@ -139,7 +144,7 @@ export default function LocalModePanel({ signedIn, listAll = false }: { signedIn
       {!LOCAL_EDITION && !signedIn && <button type="button" onClick={() => void signIn()} disabled={busy}
         className="text-flash-600 disabled:opacity-40">{busy ? t("openingSignIn") : t("signInToRecord")}</button>}
       {error && <p role="alert" className="text-flash-600">{error}</p>}
-      {recordings.length > 0 && <p className="text-ink-secondary">{t("totalOnDevice", { size: formatBytes(total), device: deviceName, days: RETENTION_DAYS })}</p>}
+      {recordings.length > 0 && <p className="text-ink-secondary">{t("totalOnDevice", { size: formatBytes(t, total), device: deviceName, days: RETENTION_DAYS })}</p>}
       {/* Windows has no on-device speech engine: say where the audio goes. */}
       {!LOCAL_EDITION && isWindows && <p className="text-ink-secondary">{t("windowsAudio")}</p>}
       {listAll && recordings.map(recordingCard)}
