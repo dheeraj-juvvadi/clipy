@@ -100,6 +100,11 @@ jobs:
       - name: Rust tests
         run: bash scripts/test-rust.sh --locked --lib
 
+      - name: Validate Clipy Local's AREC (strict)
+        run: |
+          (cd scripts/vendor/arec && shasum -a 256 -c SHA256SUMS)
+          node --test scripts/arec-validator.test.mjs
+
       - name: Local crates
         run: |
           (cd src-tauri/crates/clipy-local-edition && cargo test --locked)

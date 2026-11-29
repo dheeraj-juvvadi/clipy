@@ -2050,11 +2050,33 @@ fn write_arec(
         doc.push_str(&format!("- {line}\n"));
     }
     doc.push_str("- No general visual analysis or browser diagnostics.\n\n");
-    doc.push_str("## Important moments and screenshots\n\n");
+    doc.push_str("## Key moments\n\n");
     if frames.is_empty() {
         doc.push_str("No screenshots available yet. Inspect recording.mp4 while frames are being prepared; a partial status may require retrying in Clipy.\n\n");
     } else {
         doc.push_str(&format!("Machine-readable frame index: [frames.json](frames.json). Each moment names its evidence: a Flare highlight or pen drawing is a deliberate gesture the user made on purpose and its frame is taken at the end of the gesture; a click or pointer rest is inferred; a spoken reference comes from the transcript. Moments marked as added on this {DEVICE} were reconstructed from the interaction sidecar because the plan did not cover them. Overview samples, when present, are labeled separately from selected moments.\n\n"));
+        // AREC readers consume the inline index without opening Clipy's frame sidecar.
+        let moments: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let source = match frame["source"].as_str() {
+                    Some("spoken") => Some("deixis"),
+                    source => source,
+                };
+                json!({
+                    "t_ms": frame["timestampMs"],
+                    "caption": frame["reason"],
+                    "frame_url": frame["frame"],
+                    "source": source,
+                    "x": frame["x"],
+                    "y": frame["y"],
+                })
+            })
+            .collect();
+        doc.push_str(&format!(
+            "```json\n{}\n```\n\n",
+            serde_json::to_string_pretty(&moments)?
+        ));
     }
     for frame in frames {
         let reason = frame["reason"]
@@ -2906,6 +2928,65 @@ mod tests {
         let doc = std::fs::read_to_string(dir.path().join("recording.arec")).unwrap();
         assert!(doc.contains("-->\n\n# Checkout fix check\n"));
         assert!(doc.contains("- Recording id: test\n- Description (stated by the recorder): Pay button after the fix\n- Duration: 1000 ms\n"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes the take for scripts/arec-validator.test.mjs"]
+    fn write_synthetic_arec() -> Result<()> {
+        let dir = PathBuf::from(std::env::var("CLIPY_LOCAL_TEST_OUTPUT")?);
+        let video = dir.join("recording.mp4");
+        let bytes = std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/local-sample.mp4"),
+            &video,
+        )?;
+        let metadata = crate::types::RecordingMetadata {
+            recording_id: "synthetic-take".into(),
+            file_path: video,
+            bytes,
+            duration_ms: 1500,
+        };
+        finish(&dir, &metadata)?;
+        std::fs::copy(dir.join("recording.arec"), dir.join("preparing.arec"))?;
+
+        let transcript = Transcript {
+            through_ms: 1500,
+            segments: vec![json!({"startMs": 100, "endMs": 900, "text": "Save it here."})],
+            gaps: vec!["No recognized speech from 900 to 1500 ms.".into()],
+        };
+        let cursor = json!({
+            "sample_hz": 30, "coord_space": "logical_macos",
+            "capture": {"x": 0, "y": 0, "width": 64, "height": 36, "output_width": 64, "output_height": 36},
+            "events": [{"kind": "down", "button": 0, "time_ms": 500, "x": 16, "y": 27}],
+        });
+        write_json(&dir.join("transcript.json"), &transcript)?;
+        write_json(&dir.join("recording.cursor.json"), &cursor)?;
+        std::fs::create_dir(dir.join("frames"))?;
+        let moments = vec![
+            Moment {
+                timestamp_ms: 500,
+                reason: "Clicked Save".into(),
+                source: Some("click".into()),
+                x: Some(0.25),
+                y: Some(0.75),
+                ..Moment::default()
+            },
+            Moment {
+                timestamp_ms: 800,
+                reason: "Spoken reference to the save location".into(),
+                source: Some("spoken".into()),
+                ..Moment::default()
+            },
+        ];
+        complete(
+            &dir,
+            &serde_json::to_value(metadata)?,
+            &transcript,
+            &cursor,
+            moments,
+            &AtomicBool::new(false),
+            true,
+        )
     }
 
     #[test]

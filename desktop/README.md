@@ -109,6 +109,7 @@ video plays and the spoken audio is present.
 pnpm exec tsc --noEmit
 node --test scripts/desktop-packaging.test.mjs scripts/speech-permissions.test.mjs
 bash scripts/test-rust.sh --locked --lib   # macOS: finds the FFmpeg framework for you
+node --test scripts/arec-validator.test.mjs  # macOS, uses the staged desktop build
 ```
 
 The Bash Rust helper is macOS-only. The Windows Rust-test environment and
