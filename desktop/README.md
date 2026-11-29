@@ -107,6 +107,7 @@ video plays and the spoken audio is present.
 
 ```bash
 pnpm exec tsc --noEmit
+pnpm test
 node --test scripts/desktop-packaging.test.mjs scripts/speech-permissions.test.mjs
 bash scripts/test-rust.sh --locked --lib   # macOS: finds the FFmpeg framework for you
 ```

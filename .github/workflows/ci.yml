@@ -82,6 +82,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: pnpm install --frozen-lockfile
+      - run: pnpm test
 
       # The FFmpeg framework the recorder links against, and the app icons
       # that tauri's generate_context! embeds.
