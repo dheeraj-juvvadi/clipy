@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -11,8 +12,8 @@ import { GeminiTranscript, transcribeGemini } from "../src/providers/gemini.js";
 import { ProviderError, request, requestJson } from "../src/providers/http.js";
 import { transcribeOpenAICompatible } from "../src/providers/openai.js";
 import { runInPieces } from "../src/providers/common.js";
-import { ffmpeg, hasFfmpeg, audioInput, fakeServer, formData, json, tempDir, wavSeconds, type FakeServer, type Handler } from "./helpers.js";
 import { transcribeRevAI } from "../src/providers/revai.js";
+import { ffmpeg, hasFfmpeg, audioInput, fakeServer, formData, json, tempDir, wavSeconds, type FakeServer, type Handler, type Recorded } from "./helpers.js";
 
 const KEY = "fake-test-key-SECRETKEY-123";
 const SECRET_TEXT = "the-secret-transcript-words";
@@ -38,8 +39,25 @@ async function expectSafeError(p: Promise<unknown>, provider: string, status: nu
   expect((err as ProviderError).status).toBe(status);
 }
 
+function wavFile(path: string): File {
+  return new File([new Uint8Array(readFileSync(path))], "audio.wav", { type: "audio/wav" });
+}
+
+/** Compare every byte, including the WAV and field order. The MIME boundary is random on each serialization. */
+async function expectMultipart(req: Recorded, fields: Record<string, string | File>) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  const reference = new Response(form);
+  const boundary = (type: string) => type.split("boundary=")[1];
+  const actualBoundary = boundary(String(req.headers["content-type"]));
+  expect(actualBoundary).toBeTruthy();
+  const bytes = Buffer.from(await reference.arrayBuffer()).toString("latin1");
+  const expected = bytes.replaceAll(boundary(reference.headers.get("content-type")!), actualBoundary);
+  expect(req.body.equals(Buffer.from(expected, "latin1"))).toBe(true);
+}
+
 describe("openai-compatible", () => {
-  it("posts verbose_json with segment timestamps and maps seconds to ms", async () => {
+  it.each([undefined, "en"])("posts verbose_json with segment timestamps (language %s) and maps seconds to ms", async (language) => {
     server = await fakeServer(async (req, res) => {
       json(res, {
         text: "hello world. second",
@@ -51,12 +69,12 @@ describe("openai-compatible", () => {
       });
     });
     const input = await audioInput(3);
-    const r = await transcribeOpenAICompatible(input, { baseUrl: `${server.url}/v1/`, apiKey: KEY, model: "whisper-1" });
+    const r = await transcribeOpenAICompatible(input, { baseUrl: `${server.url}/v1/`, apiKey: KEY, model: "whisper-1", language });
     expect(r.segments).toEqual([
       { startMs: 500, endMs: 1250, text: "hello world." },
       { startMs: 1500, endMs: 2000, text: "second" },
     ]);
-    expect(r.language).toBe("english");
+    expect(r.language).toBe(language ?? "english");
     expect(r.engine).toBe("openai-compatible:whisper-1");
     expect(input.progress.at(-1)).toBe(1);
 
@@ -64,14 +82,10 @@ describe("openai-compatible", () => {
     expect(req.method).toBe("POST");
     expect(req.url).toBe("/v1/audio/transcriptions");
     expect(req.headers.authorization).toBe(`Bearer ${KEY}`);
-    const form = await formData(req);
-    expect(form.get("model")).toBe("whisper-1");
-    expect(form.get("response_format")).toBe("verbose_json");
-    expect(form.getAll("timestamp_granularities[]")).toEqual(["segment"]);
-    const file = form.get("file") as File;
-    expect(file.name).toBe("audio.wav");
-    expect(file.type).toBe("audio/wav");
-    expect(file.size).toBe(44 + 3 * 32000);
+    await expectMultipart(req, {
+      file: wavFile(input.wavPath), model: "whisper-1", response_format: "verbose_json",
+      "timestamp_granularities[]": "segment", ...(language ? { language } : {}),
+    });
   });
 
   it("splits audio over the upload limit at silences and offsets each piece", async () => {
@@ -87,7 +101,9 @@ describe("openai-compatible", () => {
       { startSec: 7, endSec: 8 },
       { startSec: 16, endSec: 17 },
     ]);
-    const r = await transcribeOpenAICompatible(input, { baseUrl: server.url, apiKey: KEY, model: "m" }, { maxUploadBytes: 44 + 10 * 32000 });
+    const r = await transcribeOpenAICompatible(input, { baseUrl: server.url, apiKey: KEY, model: "whisper-large-v3-turbo", language: "es" }, { maxUploadBytes: 44 + 10 * 32000 });
+    for (const req of server.requests) expect((await formData(req)).get("language")).toBe("es");
+    expect(r.language).toBe("es");
     expect(seen).toHaveLength(3);
     expect(seen.every((s) => s <= 10)).toBe(true);
     expect(seen.map((s) => Math.round(s * 10) / 10)).toEqual([7.5, 9, 8.5]);
@@ -139,7 +155,7 @@ describe("openai-compatible", () => {
 });
 
 describe("deepgram", () => {
-  it("posts the raw WAV with a Token header and maps utterances", async () => {
+  it.each([undefined, "fr"])("posts the raw WAV with a Token header (language %s) and maps utterances", async (language) => {
     server = await fakeServer((_req, res) =>
       json(res, {
         results: {
@@ -152,26 +168,23 @@ describe("deepgram", () => {
       }),
     );
     const input = await audioInput(3);
-    const r = await transcribeDeepgram(input, { apiKey: KEY, baseUrl: server.url });
+    const r = await transcribeDeepgram(input, { apiKey: KEY, baseUrl: server.url, language });
     expect(r.segments).toEqual([
       { startMs: 250, endMs: 1500, text: "Hello there." },
       { startMs: 2000, endMs: 2750, text: "Bye." },
     ]);
-    expect(r.language).toBe("en");
+    expect(r.language).toBe(language ?? "en");
     expect(r.engine).toBe("deepgram:nova-3");
     const [req] = server.requests;
-    const url = new URL(req.url, "http://x");
-    expect(url.pathname).toBe("/v1/listen");
-    expect(Object.fromEntries(url.searchParams)).toMatchObject({ model: "nova-3", utterances: "true", detect_language: "true", smart_format: "true" });
-    expect(url.searchParams.has("diarize")).toBe(false);
+    const selection = language ? "language=fr" : "detect_language=true";
+    expect(req.url).toBe(`/v1/listen?model=nova-3&smart_format=true&punctuate=true&utterances=true&${selection}`);
     expect("speaker" in r.segments[0]).toBe(false);
     expect(req.headers.authorization).toBe(`Token ${KEY}`);
     expect(req.headers["content-type"]).toBe("audio/wav");
-    expect(req.body.subarray(0, 4).toString()).toBe("RIFF");
-    expect(req.body.length).toBe(44 + 3 * 32000);
+    expect(req.body.equals(readFileSync(input.wavPath))).toBe(true);
   });
 
-  it("sends diarize=true and attaches speaker labels on utterances and word fallbacks", async () => {
+  it("sends diarize with an explicit language and labels utterances", async () => {
     server = await fakeServer((_req, res) =>
       json(res, {
         results: {
@@ -183,13 +196,15 @@ describe("deepgram", () => {
         },
       }),
     );
-    const r = await transcribeDeepgram(await audioInput(3), { apiKey: KEY, baseUrl: server.url, diarize: true });
+    const r = await transcribeDeepgram(await audioInput(3), { apiKey: KEY, baseUrl: server.url, diarize: true, language: "en" });
     expect(r.segments).toEqual([
       { startMs: 250, endMs: 1500, text: "Hello there.", speaker: "0" },
       { startMs: 2000, endMs: 2750, text: "Hi back.", speaker: "1" },
     ]);
     const url = new URL(server.requests[0].url, "http://x");
     expect(url.searchParams.get("diarize")).toBe("true");
+    expect(url.searchParams.get("language")).toBe("en");
+    expect(url.searchParams.has("detect_language")).toBe(false);
   });
 
   it("splits fallback words by speaker when diarize is enabled", async () => {
@@ -272,7 +287,10 @@ describe("deepgram", () => {
         },
       }),
     );
-    const r = await transcribeDeepgram(await audioInput(1), { apiKey: KEY, baseUrl: server.url, model: "nova-2" });
+    const r = await transcribeDeepgram(await audioInput(1), { apiKey: KEY, baseUrl: server.url, model: "nova-2", language: "es" });
+    expect(server.requests[0].url).toContain("model=nova-2&");
+    expect(server.requests[0].url).toContain("&language=es");
+    expect(r.language).toBe("es");
     expect(r.segments).toEqual([{ startMs: 0, endMs: 800, text: "Hi you." }]);
     expect(r.engine).toBe("deepgram:nova-2");
   });
@@ -327,7 +345,7 @@ describe("assemblyai", () => {
     expect(await responseClosed).toBe(false);
   });
 
-  it("uploads, starts a job, polls, and groups words (ms) into segments", async () => {
+  it.each([undefined, "jv"])("uploads, starts a job (language %s), polls, and groups words (ms) into segments", async (language) => {
     let polls = 0;
     server = await fakeServer((req, res) => {
       if (req.url === "/v2/upload") return json(res, { upload_url: "https://cdn.example/upload/abc" });
@@ -338,7 +356,7 @@ describe("assemblyai", () => {
         return json(res, {
           id: "t1",
           status: "completed",
-          language_code: "en_us",
+          language_code: language ? "jw" : "en_us",
           words: [
             { text: "One", start: 100, end: 400 },
             { text: "two.", start: 400, end: 3500 },
@@ -349,19 +367,23 @@ describe("assemblyai", () => {
       json(res, {}, 404);
     });
     const input = await audioInput(6);
-    const r = await transcribeAssemblyAI(input, { apiKey: KEY, baseUrl: server.url }, { pollIntervalMs: 5 });
+    const r = await transcribeAssemblyAI(input, { apiKey: KEY, baseUrl: server.url, language }, { pollIntervalMs: 5 });
     expect(r.segments).toEqual([
       { startMs: 100, endMs: 3500, text: "One two." },
       { startMs: 5000, endMs: 5400, text: "Three" },
     ]);
-    expect(r.language).toBe("en_us");
+    expect(r.language).toBe(language ?? "en_us");
     expect(r.engine).toBe("assemblyai");
     const [upload, create] = server.requests;
     expect(upload.headers.authorization).toBe(KEY);
     expect(upload.headers["content-type"]).toBe("application/octet-stream");
-    expect(upload.body.length).toBe(44 + 6 * 32000);
+    expect(upload.body.equals(readFileSync(input.wavPath))).toBe(true);
     expect(create.headers.authorization).toBe(KEY);
-    expect(JSON.parse(create.body.toString())).toEqual({ audio_url: "https://cdn.example/upload/abc", language_detection: true });
+    expect(create.body.toString()).toBe(JSON.stringify({
+      audio_url: "https://cdn.example/upload/abc", ...(language ? { language_code: "jw" } : { language_detection: true }),
+    }));
+    expect(server.requests.slice(2).map((req) => [req.method, req.url, req.body.length]))
+      .toEqual([["GET", "/v2/transcript/t1", 0], ["GET", "/v2/transcript/t1", 0]]);
     expect(polls).toBe(2);
   });
 
@@ -378,7 +400,7 @@ describe("assemblyai", () => {
     expect(r.engine).toBe("assemblyai:universal");
   });
 
-  it("sends speaker_labels when diarize is enabled and keeps speaker on utterances and words", async () => {
+  it("sends speaker_labels with an explicit language and labels utterances", async () => {
     server = await fakeServer((req, res) => {
       if (req.url === "/v2/upload") return json(res, { upload_url: "u" });
       if (req.method === "POST") {
@@ -393,8 +415,8 @@ describe("assemblyai", () => {
       }
       json(res, {}, 404);
     });
-    const r = await transcribeAssemblyAI(await audioInput(3), { apiKey: KEY, baseUrl: server.url, diarize: true }, { pollIntervalMs: 5 });
-    expect(JSON.parse(server.requests[1].body.toString())).toMatchObject({ speaker_labels: true });
+    const r = await transcribeAssemblyAI(await audioInput(3), { apiKey: KEY, baseUrl: server.url, diarize: true, language: "en" }, { pollIntervalMs: 5 });
+    expect(JSON.parse(server.requests[1].body.toString())).toEqual({ audio_url: "u", language_code: "en", speaker_labels: true });
     expect(r.segments).toEqual([
       { startMs: 100, endMs: 1100, text: "First turn.", speaker: "A" },
       { startMs: 1200, endMs: 2200, text: "Second turn.", speaker: "B" },
@@ -453,7 +475,7 @@ describe("assemblyai", () => {
 });
 
 describe("elevenlabs", () => {
-  it("posts multipart with xi-api-key and groups words, skipping spacing", async () => {
+  it.each([undefined, "en"])("posts multipart with xi-api-key (language %s) and groups words, skipping spacing", async (language) => {
     server = await fakeServer((_req, res) =>
       json(res, {
         language_code: "eng",
@@ -467,20 +489,22 @@ describe("elevenlabs", () => {
         ],
       }),
     );
-    const r = await transcribeElevenLabs(await audioInput(6), { apiKey: KEY, baseUrl: server.url });
+    const input = await audioInput(6);
+    const r = await transcribeElevenLabs(input, { apiKey: KEY, baseUrl: server.url, language });
     expect(r.segments).toEqual([
       { startMs: 100, endMs: 3200, text: "Good morning." },
       { startMs: 5000, endMs: 5500, text: "Again" },
     ]);
-    expect(r.language).toBe("eng");
+    expect(r.language).toBe(language ?? "eng");
     expect(r.engine).toBe("elevenlabs:scribe_v2");
     const [req] = server.requests;
     expect(req.url).toBe("/v1/speech-to-text");
     expect(req.headers["xi-api-key"]).toBe(KEY);
     expect(req.headers.authorization).toBeUndefined();
-    const form = await formData(req);
-    expect(form.get("model_id")).toBe("scribe_v2");
-    expect((form.get("file") as File).size).toBe(44 + 6 * 32000);
+    await expectMultipart(req, {
+      model_id: "scribe_v2", file: wavFile(input.wavPath), timestamps_granularity: "word", tag_audio_events: "false",
+      ...(language ? { language_code: language } : {}),
+    });
   });
 
   it("reports HTTP errors safely", async () => {
@@ -498,7 +522,8 @@ describe("gemini", () => {
     server = await fakeServer((_req, res) =>
       json(res, reply({ language: "de", segments: [{ start: 0.5, end: 2, text: "Guten Tag." }, { start: "00:03", end: "0:04.5", text: "Wie geht's?" }] })),
     );
-    const r = await transcribeGemini(await audioInput(5), { apiKey: KEY, baseUrl: server.url });
+    const input = await audioInput(5);
+    const r = await transcribeGemini(input, { apiKey: KEY, baseUrl: server.url });
     expect(r.segments).toEqual([
       { startMs: 500, endMs: 2000, text: "Guten Tag." },
       { startMs: 3000, endMs: 4500, text: "Wie geht's?" },
@@ -515,6 +540,9 @@ describe("gemini", () => {
     expect(Buffer.from(audio.data, "base64").length).toBe(44 + 5 * 32000);
     expect(body.generationConfig.responseMimeType).toBe("application/json");
     expect(body.generationConfig.responseSchema.required).toEqual(["segments"]);
+    // Pin the default prompt, schema and wire encoding, substituting only the known WAV bytes.
+    const expected = JSON.parse(readFileSync(new URL("./fixtures/gemini-request.json", import.meta.url), "utf8"));
+    expect(req.body.toString().replace(readFileSync(input.wavPath).toString("base64"), "<WAV>")).toBe(JSON.stringify(expected));
   });
 
   it("chunks long audio, offsets each piece and clamps times to the piece", async () => {
@@ -524,8 +552,12 @@ describe("gemini", () => {
       json(res, reply("```json\n" + JSON.stringify({ segments: [{ start: 1, end: 99, text: `part ${n}` }] }) + "\n```"));
     });
     const input = await audioInput(20, [{ startSec: 9, endSec: 11 }]);
-    const r = await transcribeGemini(input, { apiKey: KEY, baseUrl: server.url, model: "gemini-x" }, { maxSec: 12, targetSec: 10 });
+    const r = await transcribeGemini(input, { apiKey: KEY, baseUrl: server.url, model: "gemini-x", language: "es" }, { maxSec: 12, targetSec: 10 });
     expect(n).toBe(2);
+    for (const req of server.requests) {
+      expect(JSON.parse(req.body.toString()).contents[0].parts[1].text).toContain("\nThe spoken language is es (ISO 639-1).");
+    }
+    expect(r.language).toBe("es");
     expect(r.segments).toEqual([
       { startMs: 1000, endMs: 10000, text: "part 1" },
       { startMs: 11000, endMs: 20000, text: "part 2" },
@@ -1009,7 +1041,7 @@ describe("upload progress", () => {
 });
 
 describe("revai", () => {
-  it("submits multipart media, polls the job, and maps monologue elements to ms segments", async () => {
+  it.each([undefined, "es"])("submits multipart media (language %s), polls the job, and maps monologue elements to ms segments", async (language) => {
     let polls = 0;
     server = await fakeServer((req, res) => {
       if (req.url === "/speechtotext/v1/jobs" && req.method === "POST") {
@@ -1045,20 +1077,20 @@ describe("revai", () => {
       json(res, {}, 404);
     });
     const input = await audioInput(6);
-    const r = await transcribeRevAI(input, { apiKey: KEY, baseUrl: server.url }, { pollIntervalMs: 5 });
+    const r = await transcribeRevAI(input, { apiKey: KEY, baseUrl: server.url, language }, { pollIntervalMs: 5 });
     expect(r.segments).toEqual([
       { startMs: 100, endMs: 3500, text: "One two." },
       { startMs: 5000, endMs: 5400, text: "Three" },
     ]);
-    expect(r.language).toBe("en");
+    expect(r.language).toBe(language ?? "en");
     expect(r.engine).toBe("revai");
     expect(input.progress.at(-1)).toBe(1);
 
     const [create, poll1, poll2, transcript] = server.requests;
     expect(create.headers.authorization).toBe(`Bearer ${KEY}`);
-    const form = await formData(create);
-    expect((form.get("media") as File).size).toBe(44 + 6 * 32000);
-    expect(form.get("options")).toBeNull();
+    await expectMultipart(create, {
+      media: wavFile(input.wavPath), ...(language ? { options: JSON.stringify({ language: "es" }) } : {}),
+    });
     expect(poll1.headers.authorization).toBe(`Bearer ${KEY}`);
     expect(poll2.headers.authorization).toBe(`Bearer ${KEY}`);
     expect(transcript.headers.authorization).toBe(`Bearer ${KEY}`);
@@ -1066,7 +1098,7 @@ describe("revai", () => {
     expect(polls).toBe(2);
   });
 
-  it("passes the model as options.transcriber", async () => {
+  it.each([undefined, "zh"])("passes the model and optional Mandarin language (%s) in one options part", async (language) => {
     server = await fakeServer((req, res) => {
       if (req.url === "/speechtotext/v1/jobs" && req.method === "POST") {
         return json(res, { id: "rev-2", status: "transcribed" });
@@ -1076,9 +1108,11 @@ describe("revai", () => {
       }
       json(res, {}, 404);
     });
-    const r = await transcribeRevAI(await audioInput(1), { apiKey: KEY, baseUrl: server.url, model: "machine" }, { pollIntervalMs: 5 });
+    const r = await transcribeRevAI(await audioInput(1), { apiKey: KEY, baseUrl: server.url, model: "machine", language }, { pollIntervalMs: 5 });
     const form = await formData(server.requests[0]);
-    expect(JSON.parse(String(form.get("options")))).toEqual({ transcriber: "machine" });
+    expect(form.getAll("options")).toHaveLength(1);
+    expect(JSON.parse(String(form.get("options")))).toEqual(language ? { transcriber: "machine", language: "cmn" } : { transcriber: "machine" });
+    expect(r.language).toBe(language);
     expect(r.segments).toEqual([{ startMs: 0, endMs: 900, text: "Hi." }]);
     expect(r.engine).toBe("revai:machine");
   });

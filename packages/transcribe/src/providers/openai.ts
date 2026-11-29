@@ -6,6 +6,7 @@
  * back as one segment per piece.
  */
 import { z } from "zod";
+import type { OpenAICompatibleConfig } from "../types.js";
 import { joinUrl, ProviderError, requestJson } from "./http.js";
 import { maxSecForBytes, runInPieces, wholePieceSegment, type AudioInput, type EngineOutput } from "./common.js";
 
@@ -20,11 +21,7 @@ const VerboseJson = z.object({
     .nullish(),
 });
 
-export interface OpenAICompatibleConfig {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
+export type { OpenAICompatibleConfig } from "../types.js";
 
 export async function transcribeOpenAICompatible(
   input: AudioInput,
@@ -40,6 +37,7 @@ export async function transcribeOpenAICompatible(
     form.append("model", config.model);
     form.append("response_format", "verbose_json");
     form.append("timestamp_granularities[]", "segment");
+    if (config.language) form.append("language", config.language);
     const headers: Record<string, string> = {};
     if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
     const raw = await requestJson(provider, url, { method: "POST", headers, body: form }, input.signal);
@@ -54,5 +52,5 @@ export async function transcribeOpenAICompatible(
           : wholePieceSegment(parsed.data.text ?? "", durSec),
     };
   });
-  return { segments, language, engine: `openai-compatible:${config.model}`, gaps };
+  return { segments, language: config.language ?? language, engine: `openai-compatible:${config.model}`, gaps };
 }

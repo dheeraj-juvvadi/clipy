@@ -77,7 +77,21 @@ export function resolveThreads(threads?: number, available = availableParallelis
   return threads;
 }
 
-export function recognizerConfig(model: LocalModelId, dir: string, threads: number): unknown {
+// ISO 639-1 languages with a token in the pinned Whisper base model. An unknown token terminates the native worker.
+// https://github.com/k2-fsa/sherpa-onnx/blob/af2d8d81/sherpa-onnx/csrc/offline-whisper-model-config.cc
+const WHISPER_LANGUAGES = new Set(`af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu
+ha he hi hr ht hu hy id is it ja jv ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl
+ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh`.split(/\s+/));
+
+export function recognizerConfig(model: LocalModelId, dir: string, threads: number, language?: string): unknown {
+  if (model === "english-fast" && language && language !== "en") {
+    throw new Error('"english-fast" only supports English. Use "en" for "transcription.language" or select the "multilingual" model.');
+  }
+  if (model === "multilingual" && language && !WHISPER_LANGUAGES.has(language)) {
+    throw new Error('The "multilingual" Whisper model cannot transcribe the language set in "transcription.language". Choose a provider that supports it.');
+  }
+  // Whisper names its Javanese token "jw".
+  const whisperLanguage = language === "jv" ? "jw" : language ?? "";
   const p = modelFilePaths(model, dir);
   const common = { tokens: p["tokens.txt"], numThreads: threads, provider: "cpu", debug: 0 };
   return {
@@ -85,7 +99,7 @@ export function recognizerConfig(model: LocalModelId, dir: string, threads: numb
     modelConfig:
       model === "english-fast"
         ? { ...common, nemoCtc: { model: p["model.int8.onnx"] } }
-        : { ...common, whisper: { encoder: p["encoder.int8.onnx"], decoder: p["decoder.int8.onnx"], language: "", task: "transcribe" } },
+        : { ...common, whisper: { encoder: p["encoder.int8.onnx"], decoder: p["decoder.int8.onnx"], language: whisperLanguage, task: "transcribe" } },
   };
 }
 
@@ -189,9 +203,11 @@ export async function transcribeLocal(
   modelDir?: string,
   speechEngine?: string,
   threads?: number,
+  spokenLanguage?: string,
 ): Promise<EngineOutput> {
   const numThreads = resolveThreads(threads);
   const status = modelStatus(model, modelDir);
+  const config = recognizerConfig(model, status.dir, numThreads, spokenLanguage);
   if (!status.installed) throw new ModelNotInstalledError(model);
   const engine = resolveEngine(speechEngine);
   if (engine === false) {
@@ -214,7 +230,7 @@ export async function transcribeLocal(
   const withSpeech = plan.filter((p) => !noSpeech.has(p.index)).map((p) => trimPieceToSpeech(p, quiet));
 
   const job: Job = {
-    config: recognizerConfig(model, status.dir, numThreads),
+    config,
     engine,
     wav: { path: input.wavPath, dataOffset: input.info.dataOffset, dataBytes: input.info.dataBytes, sampleRate: input.info.sampleRate },
   };
@@ -275,7 +291,7 @@ export async function transcribeLocal(
   gaps.sort((a, b) => a.startMs - b.startMs);
   input.onProgress?.(1);
 
-  let language: string | undefined = model === "english-fast" ? "en" : undefined;
-  if (model === "multilingual" && langs.size > 0) language = [...langs.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  let language = spokenLanguage ?? (model === "english-fast" ? "en" : undefined);
+  if (!language && langs.size > 0) language = [...langs.entries()].sort((a, b) => b[1] - a[1])[0][0];
   return { segments, engine: `local:${model}`, language, gaps };
 }

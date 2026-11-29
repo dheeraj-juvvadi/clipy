@@ -3,6 +3,7 @@ import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { throwIfAborted } from "../audio.js";
 import { groupWordsIntoSegments, toTimeline, type TimedWord } from "../chunking.js";
+import type { HostedProviderConfig } from "../types.js";
 import type { AudioInput, EngineOutput } from "./common.js";
 import { joinUrl, ProviderError, requestJson, sleep } from "./http.js";
 
@@ -76,7 +77,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
 
 export async function transcribeRevAI(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string },
+  config: HostedProviderConfig,
   limits: RevAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "revai";
@@ -90,8 +91,10 @@ export async function transcribeRevAI(
   const audio = await readFile(input.wavPath);
   const form = new FormData();
   form.append("media", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "audio.wav");
-  if (model) {
-    form.append("options", JSON.stringify({ transcriber: model }));
+  if (model || config.language) {
+    // Rev.ai expects the ISO 639-3 code for Mandarin.
+    const language = config.language === "zh" ? "cmn" : config.language;
+    form.append("options", JSON.stringify({ transcriber: model, language }));
   }
 
   const created = Job.safeParse(
@@ -148,7 +151,7 @@ export async function transcribeRevAI(
   input.onProgress?.(1);
   return {
     segments: toTimeline(groupWordsIntoSegments(words)),
-    language: job.language || undefined,
+    language: config.language ?? (job.language || undefined),
     engine: `revai${model ? `:${model}` : ""}`,
     gaps: [],
   };

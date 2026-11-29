@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigError, configPath, explainConfig, loadConfig, presetProvider, saveConfig, type ModelPreset } from "../src/index.js";
+import { ConfigError, configPath, explainConfig, loadConfig, presetProvider, saveConfig, type ModelPreset, type StoredTranscription } from "../src/index.js";
 
 let dir: string;
 let file: string;
@@ -341,14 +341,14 @@ describe("explainConfig", () => {
   it("reports defaults, disabled providers and implicit providers", () => {
     expect(explainConfig(env)).toEqual({
       model: { preset: "default", baseUrl: null, model: null, apiKey: null },
-      transcription: { kind: "default", baseUrl: null, model: "default", apiKey: null },
+      transcription: { kind: "default", baseUrl: null, model: "default", apiKey: null, language: null },
       notes: [],
     });
 
     saveConfig({ model: null, transcription: { kind: "none" } }, env);
-    expect(explainConfig({ ...env, CLIPY_TRANSCRIBE_API_KEY: "unused", CLIPY_TRANSCRIBE_MODEL: "unused" })).toEqual({
+    expect(explainConfig({ ...env, CLIPY_TRANSCRIBE_API_KEY: "unused", CLIPY_TRANSCRIBE_MODEL: "unused", CLIPY_TRANSCRIBE_LANGUAGE: "es" })).toEqual({
       model: { preset: "file", baseUrl: null, model: null, apiKey: null },
-      transcription: { kind: "file", baseUrl: null, model: null, apiKey: null },
+      transcription: { kind: "file", baseUrl: null, model: null, apiKey: null, language: null },
       notes: [],
     });
     expect(explainConfig({ ...env, CLIPY_MODEL_API_KEY: "key" }).model).toEqual({
@@ -364,12 +364,12 @@ describe("explainConfig", () => {
     const speechKey = "fixture-speech-file-secret";
     saveConfig({
       model: { preset: "openai", baseUrl: `https://example.com/v1?key=${savedKey}`, apiKey: savedKey, model: "saved-model" },
-      transcription: { kind: "deepgram", apiKey: speechKey, model: "nova-3" },
+      transcription: { kind: "deepgram", apiKey: speechKey, model: "nova-3", language: "es" },
     }, env);
-    const explanation = explainConfig({ ...env, CLIPY_MODEL: " ", CLIPY_MODEL_API_KEY: "", CLIPY_TRANSCRIBE: " " });
+    const explanation = explainConfig({ ...env, CLIPY_MODEL: " ", CLIPY_MODEL_API_KEY: "", CLIPY_TRANSCRIBE: " ", CLIPY_TRANSCRIBE_LANGUAGE: " " });
     expect(explanation).toEqual({
       model: { preset: "file", baseUrl: "file", model: "file", apiKey: "file" },
-      transcription: { kind: "file", baseUrl: null, model: "file", apiKey: "file" },
+      transcription: { kind: "file", baseUrl: null, model: "file", apiKey: "file", language: "file" },
       notes: [],
     });
     expect(JSON.stringify(explanation)).not.toContain(savedKey);
@@ -379,12 +379,12 @@ describe("explainConfig", () => {
   it("explains discarded settings on provider switches, even before a new key is set", () => {
     saveConfig({
       model: { preset: "openai", apiKey: "fixture-model-file-secret", model: "saved-model" },
-      transcription: { kind: "deepgram", apiKey: "fixture-speech-file-secret", model: "nova-3" },
+      transcription: { kind: "deepgram", apiKey: "fixture-speech-file-secret", model: "nova-3", language: "es" },
     }, env);
     const switched = { ...env, CLIPY_MODEL_PROVIDER: "groq", CLIPY_TRANSCRIBE: "groq" };
     expect(explainConfig(switched)).toEqual({
       model: { preset: "env:CLIPY_MODEL_PROVIDER", baseUrl: "default", model: "default", apiKey: null },
-      transcription: { kind: "env:CLIPY_TRANSCRIBE", baseUrl: "default", model: "default", apiKey: null },
+      transcription: { kind: "env:CLIPY_TRANSCRIBE", baseUrl: "default", model: "default", apiKey: null, language: "file" },
       notes: [
         "saved model key not used: CLIPY_MODEL_PROVIDER switched provider",
         "saved model name not used: CLIPY_MODEL_PROVIDER switched provider",
@@ -411,14 +411,14 @@ describe("explainConfig", () => {
     const same = explainConfig({ ...env, CLIPY_MODEL_PROVIDER: "openai", CLIPY_MODEL_BASE_URL: sameUrl, CLIPY_TRANSCRIBE_BASE_URL: sameUrl });
     expect(same).toEqual({
       model: { preset: "env:CLIPY_MODEL_PROVIDER", baseUrl: "env:CLIPY_MODEL_BASE_URL", model: "file", apiKey: "file" },
-      transcription: { kind: "file", baseUrl: "env:CLIPY_TRANSCRIBE_BASE_URL", model: "file", apiKey: "file" },
+      transcription: { kind: "file", baseUrl: "env:CLIPY_TRANSCRIBE_BASE_URL", model: "file", apiKey: "file", language: null },
       notes: [],
     });
     const otherUrl = "http://localhost:8000/v1";
     const moved = explainConfig({ ...env, CLIPY_MODEL_BASE_URL: otherUrl, CLIPY_TRANSCRIBE_BASE_URL: otherUrl });
     expect(moved).toEqual({
       model: { preset: "file", baseUrl: "env:CLIPY_MODEL_BASE_URL", model: "file", apiKey: null },
-      transcription: { kind: "env:CLIPY_TRANSCRIBE_BASE_URL", baseUrl: "env:CLIPY_TRANSCRIBE_BASE_URL", model: "file", apiKey: null },
+      transcription: { kind: "env:CLIPY_TRANSCRIBE_BASE_URL", baseUrl: "env:CLIPY_TRANSCRIBE_BASE_URL", model: "file", apiKey: null, language: null },
       notes: [
         "saved model key not used: CLIPY_MODEL_BASE_URL changed the endpoint",
         "saved transcription key not used: CLIPY_TRANSCRIBE_BASE_URL changed the endpoint",
@@ -432,6 +432,70 @@ describe("explainConfig", () => {
     const moved = { ...env, CLIPY_TRANSCRIBE_BASE_URL: "http://localhost/v1" };
     expect(explainConfig(moved).transcription.model).toBeNull();
     expect(explainConfig({ ...moved, CLIPY_TRANSCRIBE_MODEL: "whisper" }).transcription.model).toBe("env:CLIPY_TRANSCRIBE_MODEL");
+  });
+});
+
+describe("transcription.language", () => {
+  const engines: StoredTranscription[] = [
+    { kind: "local", model: "multilingual" },
+    { kind: "openai", apiKey: "k" },
+    { kind: "groq", apiKey: "k" },
+    { kind: "openai-compatible", baseUrl: "http://localhost/v1", model: "m" },
+    { kind: "deepgram", apiKey: "k" },
+    { kind: "assemblyai", apiKey: "k" },
+    { kind: "elevenlabs", apiKey: "k" },
+    { kind: "gemini", apiKey: "k" },
+    { kind: "revai", apiKey: "k" },
+  ];
+
+  it.each(engines)("round-trips a language for $kind and lets the environment override it", (engine) => {
+    saveConfig({ transcription: { ...engine, language: " FR " } }, env);
+    expect(JSON.parse(readFileSync(file, "utf8")).transcription.language).toBe("fr");
+    expect(loadConfig({ ...env, CLIPY_TRANSCRIBE_LANGUAGE: "  " }).transcription).toMatchObject({ language: "fr" });
+    const override = { ...env, CLIPY_TRANSCRIBE_LANGUAGE: "DE" };
+    expect(loadConfig(override).transcription).toMatchObject({ language: "de" });
+    expect(explainConfig(override).transcription.language).toBe("env:CLIPY_TRANSCRIBE_LANGUAGE");
+    expect(loadConfig(env).transcription).toMatchObject({ language: "fr" });
+  });
+
+  it("keeps the spoken language when switching providers or endpoints", () => {
+    writeConfig({ transcription: { kind: "groq", language: "jv", apiKey: "old-key" } });
+    expect(loadConfig({ ...env, CLIPY_TRANSCRIBE: "assemblyai", CLIPY_TRANSCRIBE_API_KEY: "new-key" }).transcription)
+      .toEqual({ kind: "assemblyai", apiKey: "new-key", language: "jv" });
+    const moved = { ...env, CLIPY_TRANSCRIBE_BASE_URL: "http://localhost/v1", CLIPY_TRANSCRIBE_MODEL: "m" };
+    expect(explainConfig(moved).transcription.language).toBe("file");
+    expect(loadConfig(moved).transcription)
+      .toEqual({ kind: "openai-compatible", model: "m", baseUrl: "http://localhost/v1", apiKey: "", language: "jv" });
+    expect(loadConfig({ ...env, CLIPY_TRANSCRIBE: "none" }).transcription).toStrictEqual({ kind: "none" });
+  });
+
+  it.each(["zz", "en-US", "eng", "auto", "jw"])("rejects %s from either source and names the setting", (language) => {
+    const error = errorOf(() => loadConfig({ ...env, CLIPY_TRANSCRIBE_LANGUAGE: language }));
+    expect(error.message).toContain("transcription.language");
+    expect(error.message).toContain("CLIPY_TRANSCRIBE_LANGUAGE");
+    expect(error.message).toContain("ISO 639-1");
+    writeConfig({ transcription: { kind: "local", model: "multilingual", language } });
+    const fromFile = errorOf(() => loadConfig(env));
+    expect(fromFile.message).toContain('"transcription.language"');
+    expect(fromFile.message).toContain(file);
+  });
+
+  it("treats a blank env var as absent and requires an omitted field in the file", () => {
+    expect(loadConfig({ ...env, CLIPY_TRANSCRIBE_LANGUAGE: "" }).transcription).toStrictEqual({ kind: "local", model: "english-fast" });
+    writeConfig({ transcription: { kind: "local", language: " " } });
+    expect(errorOf(() => loadConfig(env)).message).toContain('"transcription.language"');
+  });
+
+  it("accepts English on english-fast and explains how to select another language", () => {
+    const spanish = { ...env, CLIPY_TRANSCRIBE_LANGUAGE: "es" };
+    expect(loadConfig({ ...env, CLIPY_TRANSCRIBE_LANGUAGE: "EN" }).transcription)
+      .toEqual({ kind: "local", model: "english-fast", language: "en" });
+    const error = errorOf(() => loadConfig(spanish));
+    for (const field of ["english-fast", "transcription.language", "CLIPY_TRANSCRIBE_LANGUAGE", "multilingual"]) {
+      expect(error.message).toContain(field);
+    }
+    expect(loadConfig({ ...spanish, CLIPY_TRANSCRIBE_MODEL: "multilingual" }).transcription)
+      .toEqual({ kind: "local", model: "multilingual", language: "es" });
   });
 });
 

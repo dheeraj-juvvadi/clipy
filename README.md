@@ -237,6 +237,19 @@ The last line prints the path of `recording.arec`. Give that path to your
 agent. `clipy context import demo.mov --local` does the same for a video file,
 and `clipy local status` shows your settings.
 
+If you know the spoken language, set `transcription.language` in the local
+config file. For example, to transcribe Spanish on-device, download the
+`multilingual` model and use this setting.
+
+```json
+{ "transcription": { "kind": "local", "model": "multilingual", "language": "es" } }
+```
+
+`CLIPY_TRANSCRIBE_LANGUAGE` overrides the file for any transcription engine.
+Use a two-letter ISO 639-1 code supported by your model. Codes are saved in
+lowercase. To use the engine's default, omit the field and unset the env var.
+The `english-fast` model accepts only `en`.
+
 To let a model pick spoken moments too ("this button", "it breaks here"), point
 Clipy at a model you run yourself:
 

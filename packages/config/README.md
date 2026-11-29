@@ -52,8 +52,14 @@ Settings come from the JSON file at `configPath()`, and non-empty environment va
 | `CLIPY_TRANSCRIBE` | `transcription.kind` |
 | `CLIPY_TRANSCRIBE_API_KEY` | `transcription.apiKey` |
 | `CLIPY_TRANSCRIBE_MODEL` | `transcription.model` |
+| `CLIPY_TRANSCRIBE_LANGUAGE` | `transcription.language` (spoken language, ISO 639-1) |
 | `CLIPY_TRANSCRIBE_BASE_URL` | `transcription.baseUrl` (OpenAI-compatible only) |
 | `CLIPY_LOCAL_CONFIG` | the file's path |
+
+`explainConfig().transcription.language` is `"file"` or
+`"env:CLIPY_TRANSCRIBE_LANGUAGE"` when a language is selected. It is `null`
+when the engine uses its own default or transcription is disabled.
+With Rev.ai, `zh` selects Mandarin.
 
 ## Config File Locations
 

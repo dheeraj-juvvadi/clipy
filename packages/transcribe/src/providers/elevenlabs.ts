@@ -1,6 +1,7 @@
 /** ElevenLabs Scribe `/v1/speech-to-text`: word timestamps grouped into segments. */
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
+import type { HostedProviderConfig } from "../types.js";
 import { joinUrl, ProviderError, requestJson } from "./http.js";
 import { groupWordsIntoSegments, toTimeline } from "../chunking.js";
 import { uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
@@ -20,7 +21,7 @@ const Answer = z
 
 export async function transcribeElevenLabs(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string },
+  config: HostedProviderConfig,
 ): Promise<EngineOutput> {
   const provider = "elevenlabs";
   const model = config.model || ELEVENLABS_DEFAULT_MODEL;
@@ -30,6 +31,7 @@ export async function transcribeElevenLabs(
   form.append("file", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "audio.wav");
   form.append("timestamps_granularity", "word");
   form.append("tag_audio_events", "false");
+  if (config.language) form.append("language_code", config.language);
   const raw = await requestJson(
     provider,
     joinUrl(config.baseUrl || ELEVENLABS_BASE_URL, "v1/speech-to-text"),
@@ -47,7 +49,7 @@ export async function transcribeElevenLabs(
   input.onProgress?.(1);
   return {
     segments: toTimeline(groupWordsIntoSegments(words), input.info.durationSec),
-    language: parsed.data.language_code ?? undefined,
+    language: config.language ?? parsed.data.language_code ?? undefined,
     engine: `elevenlabs:${model}`,
     gaps: [],
   };

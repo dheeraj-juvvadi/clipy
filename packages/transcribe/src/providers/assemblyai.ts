@@ -1,6 +1,7 @@
 /** AssemblyAI: upload the audio, start a transcript job, poll until it finishes. */
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
+import type { HostedProviderConfig } from "../types.js";
 import { joinUrl, ProviderError, requestJson, sleep } from "./http.js";
 import { groupWordsIntoSegments, toTimeline } from "../chunking.js";
 import { speakerField, uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
@@ -27,7 +28,7 @@ export interface AssemblyAILimits {
 
 export async function transcribeAssemblyAI(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string; diarize?: boolean },
+  config: HostedProviderConfig & { diarize?: boolean },
   limits: AssemblyAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "assemblyai";
@@ -57,7 +58,10 @@ export async function transcribeAssemblyAI(
   if (!up.success) throw new ProviderError(provider, 200, "upload answer had no upload_url");
   report(0.2);
 
-  const body: Record<string, unknown> = { audio_url: up.data.upload_url, language_detection: true };
+  const body: Record<string, unknown> = { audio_url: up.data.upload_url };
+  // AssemblyAI's language_code for Javanese is "jw".
+  if (config.language) body.language_code = config.language === "jv" ? "jw" : config.language;
+  else body.language_detection = true;
   if (config.model) body.speech_models = [config.model];
   if (config.diarize) body.speaker_labels = true;
   const created = Job.safeParse(
@@ -104,7 +108,7 @@ export async function transcribeAssemblyAI(
   report(1);
   return {
     segments: toTimeline(segments, input.info.durationSec),
-    language: job.language_code ?? undefined,
+    language: config.language ?? job.language_code ?? undefined,
     engine: `assemblyai${config.model ? `:${config.model}` : ""}`,
     gaps: [],
   };
