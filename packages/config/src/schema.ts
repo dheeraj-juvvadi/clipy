@@ -63,6 +63,15 @@ export type StoredTranscription =
  * Unknown top-level keys are kept, so a newer version's settings survive a
  * save from an older one. Inside `model` and `transcription` unknown keys are
  * errors, which catches typos such as `apikey`.
+ *
+ * Editors can check the file against `config.schema.json`, generated from
+ * `storedConfigSchema` with `pnpm --filter @clipy/local-config run schema`.
+ * Add a top-level `"$schema"` key with its URL,
+ * `https://raw.githubusercontent.com/clipy-recorder/clipy/main/packages/config/config.schema.json`,
+ * or a path to a local copy; VS Code and other JSON Schema aware editors then
+ * suggest values and flag typos. The key is kept like any other unknown
+ * top-level key. The schema describes the file as written: Clipy also trims
+ * strings and checks that endpoint URLs use http or https when it reads it.
  */
 export interface StoredConfig {
   version?: 1;
@@ -82,7 +91,7 @@ export function isHttpUrl(value: string): boolean {
 }
 
 const nonEmpty = z.string().trim().min(1, "must not be empty");
-const httpUrl = z.string().trim().refine(isHttpUrl, HTTP_URL_MESSAGE);
+const httpUrl = z.string().trim().refine(isHttpUrl, HTTP_URL_MESSAGE).describe("An HTTP or HTTPS endpoint URL.");
 
 const storedModelSchema = z.strictObject({
   preset: z.enum(MODEL_PRESETS),
@@ -101,9 +110,23 @@ const storedTranscriptionSchema = z.discriminatedUnion("kind", [
 
 export const storedConfigSchema = z.looseObject({
   version: z.literal(1).optional(),
-  model: storedModelSchema.nullable().optional(),
-  transcription: storedTranscriptionSchema.optional(),
+  model: storedModelSchema.nullable().optional().describe("Model provider for spoken cues. Omit or set to null to use rules only."),
+  transcription: storedTranscriptionSchema.optional().describe("How recordings are transcribed. Defaults to the english-fast local model."),
+}).meta({
+  $id: "https://raw.githubusercontent.com/clipy-recorder/clipy/main/packages/config/config.schema.json",
+  title: "Clipy Local settings",
+  description: "Model provider and transcription settings for Clipy Local recordings.",
 });
+
+/** Describe config.json before Clipy trims strings, checks URLs and resolves defaults. */
+export function configSchemaJson(): string {
+  const schema = z.toJSONSchema(storedConfigSchema, {
+    target: "draft-2020-12",
+    io: "input",
+    unrepresentable: "any",
+  });
+  return `${JSON.stringify(schema, null, 2)}\n`;
+}
 
 /**
  * One line per problem, naming the field. Zod issues here never carry the

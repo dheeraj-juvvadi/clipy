@@ -7,9 +7,10 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "files": ["dist", "config.schema.json"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "schema": "pnpm --filter @clipy/local-config... run build && node scripts/generate-schema.mjs",
     "pretypecheck": "node scripts/ensure-moments-source.mjs",
     "typecheck": "tsc -p tsconfig.check.json",
     "pretest": "node scripts/ensure-moments-source.mjs",
