@@ -8,7 +8,7 @@ import { transcribeAssemblyAI } from "../src/providers/assemblyai.js";
 import { transcribeDeepgram } from "../src/providers/deepgram.js";
 import { transcribeElevenLabs } from "../src/providers/elevenlabs.js";
 import { GeminiTranscript, transcribeGemini } from "../src/providers/gemini.js";
-import { ProviderError, request, requestJson } from "../src/providers/http.js";
+import { ProviderError, request, requestJson, retryAfterMs } from "../src/providers/http.js";
 import { transcribeOpenAICompatible } from "../src/providers/openai.js";
 import { runInPieces } from "../src/providers/common.js";
 import { ffmpeg, hasFfmpeg, audioInput, fakeServer, formData, json, tempDir, wavSeconds, type FakeServer, type Handler } from "./helpers.js";
@@ -571,6 +571,99 @@ describe("gemini", () => {
         expect(GeminiTranscript.safeParse(seg(s)).success).toBe(false);
       }
     });
+  });
+});
+
+describe("rate limits", () => {
+  it("bounds Retry-After seconds and HTTP dates, with a short fallback", () => {
+    const now = Date.UTC(2026, 0, 1, 0, 0, 0, 250);
+    expect(retryAfterMs("2", now)).toBe(2000);
+    expect(retryAfterMs("0", now)).toBe(0);
+    expect(retryAfterMs("9".repeat(400), now)).toBe(30_000);
+    expect(retryAfterMs("Thu, 01 Jan 2026 00:00:03 GMT", now)).toBe(2750);
+    expect(retryAfterMs("Thursday, 01-Jan-26 00:00:03 GMT", now)).toBe(2750);
+    expect(retryAfterMs("Thu Jan  1 00:00:03 2026", now)).toBe(2750);
+    expect(retryAfterMs("Thu, 01 Jan 2026 00:01:00 GMT", now)).toBe(30_000);
+    expect(retryAfterMs("Thu, 01 Jan 2026 00:00:00 GMT", now)).toBe(0);
+    for (const invalid of [null, "", "-1", "1.5", "later"]) expect(retryAfterMs(invalid, now)).toBe(1000);
+  });
+
+  it("replays a rate-limited multipart upload with its original boundary and bytes", async () => {
+    server = await fakeServer((_req, res) => {
+      if (server!.requests.length === 2) return json(res, { text: "heard" });
+      res.setHeader("retry-after", "0");
+      json(res, { error: SECRET_TEXT }, 429);
+    });
+    const result = await transcribeOpenAICompatible(await audioInput(3), { baseUrl: server.url, apiKey: KEY, model: "m" });
+    expect(result.segments).toEqual([{ startMs: 0, endMs: 3000, text: "heard" }]);
+    expect(server.requests).toHaveLength(2);
+    const [first, retry] = server.requests;
+    expect(retry.headers["content-type"]).toBe(first.headers["content-type"]);
+    expect(retry.body.equals(first.body)).toBe(true);
+    expect(((await formData(retry)).get("file") as File).size).toBe(44 + 3 * 32000);
+  });
+
+  it("can resend a one-shot body after a 503 through request()", async () => {
+    server = await fakeServer((_req, res) => {
+      res.setHeader("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT");
+      json(res, {}, server!.requests.length === 1 ? 503 : 200);
+    });
+    const bytes = Buffer.from([0, 255, 42]);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    const response = await request("assemblyai", server.url, { method: "POST", body });
+    expect(await response.json()).toEqual({});
+    expect(server.requests.map((r) => r.body)).toEqual([bytes, bytes]);
+  });
+
+  it("retries only the AssemblyAI poll that was refused", async () => {
+    server = await fakeServer((req, res) => {
+      if (req.url === "/v2/upload") return json(res, { upload_url: "u" });
+      if (req.method === "POST") return json(res, { id: "t", status: "queued" });
+      if (server!.requests.length === 4) return json(res, { id: "t", status: "completed" });
+      res.setHeader("retry-after", "0");
+      json(res, {}, 503);
+    });
+    await transcribeAssemblyAI(await audioInput(1), { apiKey: KEY, baseUrl: server.url }, { pollIntervalMs: 0 });
+    expect(server.requests.map((r) => [r.method, r.url])).toEqual([
+      ["POST", "/v2/upload"], ["POST", "/v2/transcript"], ["GET", "/v2/transcript/t"], ["GET", "/v2/transcript/t"],
+    ]);
+  });
+
+  it.each([
+    [429, "gemini transcription failed (HTTP 429): rate limited, try again later"],
+    [401, "gemini transcription failed (HTTP 401): check the API key"],
+  ] as const)("reports the final HTTP %i exactly after two attempts", async (status, message) => {
+    server = await fakeServer((_req, res) => {
+      res.setHeader("retry-after", "0");
+      json(res, { error: SECRET_TEXT }, server!.requests.length === 1 ? 429 : status);
+    });
+    await expect(requestJson("gemini", server.url, {})).rejects.toMatchObject({ name: "ProviderError", status, message });
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it("cancels the wait after the client discards an unfinished error response", async () => {
+    const ac = new AbortController();
+    server = await fakeServer((_req, res) => {
+      res.on("close", () => ac.abort(new Error("stop")));
+      res.writeHead(429, { "retry-after": "30" });
+      res.write(SECRET_TEXT);
+    });
+    await expect(requestJson("gemini", server.url, {}, ac.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.requests).toHaveLength(1);
+  }, 3000);
+
+  it.each(["HTTP 500", "lost reply"])("does not resubmit a POST after %s", async (failure) => {
+    server = await fakeServer((_req, res) => {
+      if (failure === "lost reply") res.destroy();
+      else json(res, {}, 500);
+    });
+    await expect(requestJson("assemblyai", server.url, { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ProviderError);
+    expect(server.requests).toHaveLength(1);
   });
 });
 
