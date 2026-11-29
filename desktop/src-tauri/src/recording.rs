@@ -8,6 +8,7 @@
 //! State:
 //!   Idle → Countdown → Recording → Stopping → Uploading → Idle
 
+#[cfg(target_os = "macos")]
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,8 +25,9 @@ use crate::types::{
     RecordingMetadata, RecordingPhase, RecordingStateDto, RecoverableRecordingDto, ShareLinkDto,
     SourceHighlightRectDto, StudioRecordingDto, VideoOptionsDto, WebcamCaptureDto,
     EVENT_COUNTDOWN_TICK, EVENT_RECORDING_AUDIO_WARNING, EVENT_RECORDING_STATE_CHANGED,
-    EVENT_SHARE_LINK_READY, EVENT_STUDIO_RECORDING_UPDATED,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::types::{EVENT_SHARE_LINK_READY, EVENT_STUDIO_RECORDING_UPDATED};
 
 // A 1080p H.264 desktop recording at the current 6 Mbps target plus audio
 // is roughly 3 GiB/hour. Requiring 5 GiB avoids immediate encoder/uploader
@@ -205,8 +207,7 @@ use crate::capture::macos::{ScreenCaptureHandles, ScreenCapturer, VideoSample};
 use crate::capture::mic_timeline::MicTimeline;
 #[cfg(target_os = "macos")]
 use crate::encoder::{
-    cm_audio_to_frame, Config as EncoderConfig, Mp4Encoder, AUDIO_CHANNELS, SAMPLE_RATE,
-    VIDEO_TIME_BASE,
+    cm_audio_to_frame, Config as EncoderConfig, Mp4Encoder, AUDIO_CHANNELS, VIDEO_TIME_BASE,
 };
 #[cfg(target_os = "macos")]
 use crate::upload::UploaderHandle;
@@ -222,10 +223,10 @@ use crate::capture::windows::{
     MicSupervisor as WinMicSupervisor, ScreenCaptureHandles as WinScreenCaptureHandles,
     ScreenCapturer as WinScreenCapturer, VideoFrame as WinVideoFrame,
 };
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use crate::encoder::SAMPLE_RATE;
 #[cfg(target_os = "windows")]
-use crate::encoder::{
-    Config as EncoderConfig, Mp4Encoder, AUDIO_CHANNELS, SAMPLE_RATE, VIDEO_TIME_BASE,
-};
+use crate::encoder::{Config as EncoderConfig, Mp4Encoder, AUDIO_CHANNELS, VIDEO_TIME_BASE};
 use crate::upload::StreamingUploader;
 #[cfg(target_os = "windows")]
 use crate::upload::UploaderHandle;
@@ -4097,7 +4098,6 @@ async fn run_countdown<R: Runtime>(app: &AppHandle<R>, seconds: u32) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn surface_share_link<R: Runtime>(app: &AppHandle<R>, share: &ShareLinkDto) {
     use tauri_plugin_clipboard_manager::ClipboardExt;
     use tauri_plugin_shell::ShellExt;
@@ -4128,7 +4128,6 @@ fn surface_share_link<R: Runtime>(app: &AppHandle<R>, share: &ShareLinkDto) {
 /// write landed: claiming a copy that failed would send the user to paste
 /// whatever their clipboard held before. Best effort, like the other
 /// notifications: macOS may hold them until authorization is granted.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn notify_share_link<R: Runtime>(app: &AppHandle<R>, copied: bool) {
     use tauri_plugin_notification::NotificationExt;
     let body = crate::i18n::t(if copied {
@@ -6280,12 +6279,11 @@ async fn start_capture<R: Runtime>(
     _audio: &AudioOptionsDto,
     _video: &VideoOptionsDto,
     _webcam: Option<WebcamCaptureDto>,
+    _capture_source: Option<CaptureSourceMetadataDto>,
     _state: &Arc<Mutex<RecordingStateDto>>,
     _mode: crate::types::RecordingMode,
 ) -> Result<()> {
-    Err(anyhow!(
-        "screen capture is only implemented for macOS and Windows"
-    ))
+    bail!(crate::unsupported_on_this_platform("Capture"))
 }
 
 // ===========================================================================
@@ -8215,12 +8213,15 @@ mod cursor_sidecar_tests {
         CaptureViewport, CoordSpace, CursorEvent, CursorTrack, CursorTracker,
     };
     use crate::types::{
-        AudioOptionsDto, CaptureSourceDto, CaptureSourceMetadataDto, RecordingMode,
-        RecordingSourceTab, StudioRecordingDto, WebcamCaptureDto, WebcamLayoutDto,
+        AudioOptionsDto, CaptureSourceDto, CaptureSourceMetadataDto, RecordingSourceTab,
+        StudioRecordingDto, WebcamCaptureDto,
     };
+    #[cfg(target_os = "macos")]
+    use crate::types::{RecordingMode, WebcamLayoutDto};
     use crate::zoom_segments::{FocalCurvePoint, ZoomSegment};
-    use std::path::PathBuf;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(target_os = "macos")]
+    use std::{path::PathBuf, time::Instant};
 
     #[cfg(target_os = "macos")]
     #[test]

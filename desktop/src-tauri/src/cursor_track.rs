@@ -687,7 +687,7 @@ pub fn current_cursor_position() -> Option<(i32, i32)> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let device = DeviceState::new();
+        let device = DeviceState::checked_new()?;
         current_mouse_sample(&device).map(|sample| (sample.x, sample.y))
     }
 }
@@ -751,7 +751,9 @@ fn poll_loop(
     #[cfg(not(target_os = "macos"))]
     let _ = &click_elements;
     #[cfg(not(target_os = "macos"))]
-    let device = DeviceState::new();
+    let Some(device) = DeviceState::checked_new() else {
+        return;
+    };
     // Only macOS records a window by itself; the Windows app always records
     // the fixed area and never passes a timeline config.
     #[cfg(not(target_os = "macos"))]
@@ -1560,6 +1562,13 @@ pub(crate) fn set_ignore_cursor_events<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     ignore: bool,
 ) -> tauri::Result<()> {
+    // Tao enables click-through on the native GDK window. Our overlays can
+    // still be hidden and unrealized when this request reaches its event loop.
+    #[cfg(target_os = "linux")]
+    if ignore {
+        let message = crate::unsupported_on_this_platform("Click-through overlays");
+        return Err(anyhow::Error::msg(message).into());
+    }
     #[cfg(target_os = "macos")]
     let change = own_click_through::begin_change();
     let result = window.set_ignore_cursor_events(ignore);
@@ -2502,7 +2511,9 @@ pub(crate) fn current_primary_button_active() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn current_primary_button_active() -> bool {
-    let device = DeviceState::new();
+    let Some(device) = DeviceState::checked_new() else {
+        return false;
+    };
     device
         .get_mouse()
         .button_pressed

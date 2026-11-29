@@ -60,30 +60,11 @@ fs2 = "0.4"
 time = { version = "0.3", features = ["parsing"] }
 
 # ---------------------------------------------------------------------------
-# Cross-platform runtime deps — required by BOTH macOS and Windows.
+# Cross-platform runtime dependencies.
 #
-# These MUST NOT live under a per-OS `[target.…]` table. `encoder.rs`,
-# `monitoring.rs` and the `sentry`/`global-shortcut` wiring in `lib.rs` are
-# ungated modules, and `capture/windows.rs` needs `cpal` while the Windows
-# pump in `recording.rs` needs `ffmpeg`. Until 2026-08-15 this whole block
-# sat inside `cfg(target_os = "macos")`, which is why the Windows target had
-# never compiled once: it resolved without ffmpeg, cpal, or any of the five
-# Tauri plugins, so `cargo check` died in the build script on the first
-# missing plugin permission (`clipboard-manager:allow-write-text`).
+# The encoder, clipboard image helpers and Tauri plugin permissions are
+# shared by all desktop targets.
 # ---------------------------------------------------------------------------
-
-# Phase 5 polish — cursor + click tracking for Screen Studio-style auto-zoom.
-# `device_query` polls global mouse position via Core Graphics on macOS and
-# Win32 GetCursorPos / GetAsyncKeyState on Windows. Position polling needs
-# no special permission on either OS; click polling reads keyboard/mouse
-# button state via the same APIs. Same crate Cap.so uses, public API only —
-# none of Cap's AGPL cursor-capture code is reused. Cross-platform.
-#
-# NOTE: `cursor_track.rs` gates its use on `cfg(not(target_os = "macos"))`,
-# so Windows is the ONLY desktop platform that actually calls this. It used
-# to be declared under `cfg(unix)` — false on Windows — meaning the one
-# platform that needs it was the one platform that never got it.
-device_query = "4.0.1"
 
 # Phase 2 — capture + recording pipeline.
 #
@@ -93,9 +74,8 @@ device_query = "4.0.1"
 # lives in `encoder.rs`). Both mux fragmented MP4 via libavformat.
 uuid = { version = "1", features = ["v4", "serde"] }
 bytes = "1"
-futures = "0.3"
 regex = "1"
-cpal = "0.15"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 ffmpeg = { package = "ffmpeg-next", git = "https://github.com/CapSoftware/rust-ffmpeg", rev = "49db1fede112" }
 
 # Phase 3 — clipboard + native notifications
@@ -113,11 +93,19 @@ tauri-plugin-global-shortcut = "2"
 clipy-local-moments = { path = "crates/clipy-local-moments", optional = true }
 clipy-local-edition = { path = "crates/clipy-local-edition", optional = true }
 
+# Only the native audio capture backends open cpal streams.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+cpal = "0.15"
+
+# macOS reads the cursor through Core Graphics.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+device_query = "4.0.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+futures = "0.3"
 security-framework = "3"
 cap-camera = { git = "https://github.com/CapSoftware/Cap", rev = "52b0acc85570abf77748fe5533a42fbc0f2de556", package = "cap-camera" }
 cap-camera-ffmpeg = { git = "https://github.com/CapSoftware/Cap", rev = "52b0acc85570abf77748fe5533a42fbc0f2de556", package = "cap-camera-ffmpeg" }
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 # Camera preview socket (`camera_preview_ws.rs`), the transport Cap uses for
 # its camera window.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
@@ -171,7 +159,7 @@ features = [
 # `windows-capture` uses the Windows Graphics Capture (WGC) API on Win10
 # 1903+ — same primitive every modern recorder (OBS, Cap.so, ShareX) builds
 # on. We use it for the screen lane; system-audio loopback rides through
-# cpal's WASAPI backend (already a cross-platform dep below).
+# cpal's WASAPI backend.
 #
 # `windows` is Microsoft's official windows-rs crate; we keep a small surface
 # here for any direct Win32 calls we need (e.g. enumerating displays for the
@@ -214,7 +202,6 @@ windows = { version = "0.58", features = [
     # Clipboard history pastes into the previous window with SendInput.
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
-image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
 # Expired local recordings go to the Recycle Bin, as macOS sends them to the
 # Trash: recoverable, never silently gone.
 trash = "5"

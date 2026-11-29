@@ -75,6 +75,33 @@ The recorder encodes through FFmpeg 7.
   it cannot find `libclang.dll`, open a new terminal or set
   `LIBCLANG_PATH=C:\Program Files\LLVM\bin`.
 
+### Compile-check on Linux
+
+Ubuntu 24.04 can compile Clipy Local. Screen, camera and audio recording in
+the desktop app are not supported on Linux yet. From the repository root:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  build-essential pkg-config libclang-dev libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev \
+  libavcodec-dev libavformat-dev libavutil-dev libavdevice-dev \
+  libavfilter-dev libswscale-dev libswresample-dev
+
+cd desktop
+pnpm install --frozen-lockfile
+pnpm setup:native-deps
+pnpm tauri:icon
+pnpm run build
+cd src-tauri
+cargo check --locked
+```
+
+The pinned FFmpeg bindings compile against Ubuntu's FFmpeg 6.1 development
+packages. `setup:native-deps` uses `pkg-config` to point the build at the
+installed headers and libraries. The compile check needs no speech engine,
+model downloads or Windows segmentation assets.
+
 ### macOS permissions
 
 A self-built app is signed ad hoc. macOS ties the Screen Recording and

@@ -18,14 +18,11 @@
 //! happen on the same thread.
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Runtime};
 use tokio::sync::{oneshot, watch};
-
-use crate::capture::level::samples_level;
-use crate::types::EVENT_MIC_MONITOR_LEVEL;
 
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound on waiting for the input stream to be released before a recording
@@ -175,6 +172,11 @@ mod platform {
 /// Open, read and stop entirely on the calling (monitor) thread.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn run<R: Runtime>(app: AppHandle<R>, device_id: Option<String>, mut stop_rx: watch::Receiver<bool>) {
+    use crate::capture::level::samples_level;
+    use crate::types::EVENT_MIC_MONITOR_LEVEL;
+    use std::time::Instant;
+    use tauri::Emitter;
+
     let runtime = match tokio::runtime::Builder::new_current_thread().build() {
         Ok(runtime) => runtime,
         Err(err) => {

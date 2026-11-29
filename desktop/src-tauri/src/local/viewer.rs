@@ -189,6 +189,8 @@ pub fn reveal_local_recording_file(path: PathBuf) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
-        Err("Local mode is available on macOS and Windows only".into())
+        Err(crate::unsupported_on_this_platform(
+            "Revealing a recording file",
+        ))
     }
 }

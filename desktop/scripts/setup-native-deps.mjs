@@ -12,7 +12,8 @@
  *     at its headers and libraries when compiling.
  *
  * Runs again only when the pinned version or architecture changes (a
- * `.version` file records the last unpack). Other platforms: nothing to do.
+ * `.version` file records the last unpack). Linux uses the system FFmpeg
+ * headers and libraries in that same layout. Windows supplies FFMPEG_DIR.
  */
 
 import { execFile } from "node:child_process";
@@ -94,6 +95,21 @@ async function signDylibs(dir) {
 }
 
 async function main() {
+  if (process.platform === "linux") {
+    if (process.env.FFMPEG_DIR) {
+      log("using FFmpeg from FFMPEG_DIR");
+      return;
+    }
+    // ffmpeg-sys-next expects FFMPEG_DIR/{include,lib}. Ubuntu puts the
+    // headers and libraries in architecture-specific directories.
+    await mkdir(outDir, { recursive: true });
+    for (const [name, variable] of [["include", "includedir"], ["lib", "libdir"]]) {
+      const { stdout } = await run("pkg-config", [`--variable=${variable}`, "libavcodec"]);
+      await run("ln", ["-sfnT", stdout.trim(), join(outDir, name)]);
+    }
+    log("using system FFmpeg");
+    return;
+  }
   if (process.platform !== "darwin") {
     log(`nothing to do on ${process.platform}`);
     return;

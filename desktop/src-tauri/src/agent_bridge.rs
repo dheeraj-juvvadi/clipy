@@ -612,6 +612,9 @@ async fn agent_preflight(app: &AppHandle, mode: RecordingMode) -> Result<(), Str
 }
 
 async fn cmd_start(app: &AppHandle, req: BridgeRequest) -> String {
+    if let Err(message) = crate::capture::ensure_supported() {
+        return err_json("start_failed", &message);
+    }
     let mode = agent_mode(req.local);
     let bearer = match agent_bearer(app, mode) {
         Ok(token) => token,
