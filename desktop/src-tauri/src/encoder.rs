@@ -1139,11 +1139,7 @@ fn read_f32_sample(bytes: &[u8], sample_idx: usize) -> Result<f32> {
     Ok(f32::from_ne_bytes(bytes[start..end].try_into().unwrap()))
 }
 
-// ---------------------------------------------------------------------------
-// Smoke test (macOS only — uses a hardcoded brew ffprobe path for verification)
-// ---------------------------------------------------------------------------
-
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

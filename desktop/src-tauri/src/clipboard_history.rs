@@ -1770,16 +1770,24 @@ mod tests {
         history.record("kept".into(), None);
         let reloaded = ClipboardHistory::load(Some(path), true);
         assert_eq!(texts(&reloaded.snapshot()), ["kept"]);
-        // A failed write leaves the entries in place.
-        let blocked = ClipboardHistory::load(Some(dir.path().join("missing").join("x").join(FILE_NAME)), true);
-        blocked.entries.lock().push(ClipEntry { id: 1, text: "kept".into(), image: None, favorite: false, copied_at: 0 });
-        std::fs::write(dir.path().join("missing"), b"not a directory").unwrap();
-        assert!(blocked.remove(1).is_err());
-        assert_eq!(texts(&blocked.snapshot()), ["kept"]);
         reloaded.clear().unwrap();
         assert!(reloaded.snapshot().is_empty());
         // Cleared means the file is gone, not an empty list left on disk.
         assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_entry_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let history = ClipboardHistory::load(Some(path.clone()), true);
+        history.record("kept".into(), None);
+        let id = history.snapshot()[0].id;
+        // Removing a directory as a file fails on both Windows and Unix.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(history.remove(id).is_err());
+        assert_eq!(texts(&history.snapshot()), ["kept"]);
     }
 
     fn picture(seed: u8, width: u32, height: u32) -> image::RgbaImage {
