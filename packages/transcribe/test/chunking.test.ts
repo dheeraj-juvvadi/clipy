@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   groupTokensIntoSegments,
+  groupWordsForLanguage,
   groupWordsIntoSegments,
   mergePieces,
   parseSilencedetectOutput,
@@ -436,5 +437,35 @@ describe("grouping", () => {
       { start: 3.1, end: 3.5, text: "Next" },
     ];
     expect(groupWordsIntoSegments(words).map((segment) => segment.text)).toEqual([text, "Next"]);
+  });
+
+  it.each(["。", "！", "？"])("breaks at %s after three seconds of Japanese speech", (mark) => {
+    const words = [
+      { start: 0.1, end: 1.1, text: "まだ" },
+      { start: 1.1, end: 3.2, text: "です" + mark },
+      { start: 3.3, end: 3.8, text: "次" },
+    ];
+    expect(groupWordsForLanguage(words, "ja-JP")).toEqual([
+      { start: 0.1, end: 3.2, text: "まだです" + mark },
+      { start: 3.3, end: 3.8, text: "次" },
+    ]);
+  });
+
+  it("uses timed tokens if the full transcript disagrees, even after a matching prefix", () => {
+    const words = ["省", "下", "8", "0", "%"].map((text, i) => ({ text, start: i / 5, end: (i + 1) / 5 }));
+    for (const language of ["ZH_hant", "cmn", "yue"]) {
+      expect(groupWordsForLanguage(words, language, "省 下80%额外")).toEqual([{ start: 0, end: 1, text: "省下80%" }]);
+    }
+  });
+
+  it.each([
+    ["lo", "ຂອບ", "ໃຈ", "ຂອບໃຈ"],
+    ["khm", "អរ", "គុណ", "អរគុណ"],
+    ["mya", "ကျေးဇူး", "တင်ပါတယ်", "ကျေးဇူးတင်ပါတယ်"],
+    ["ko-KR", "화면을", "여세요", "화면을 여세요"],
+    ["und", "read", "on", "read on"],
+  ])("groups bare words for %s", (language, first, second, expected) => {
+    const words = [{ start: 0, end: 0.5, text: first }, { start: 0.5, end: 1, text: second }];
+    expect(groupWordsForLanguage(words, language)).toEqual([{ start: 0, end: 1, text: expected }]);
   });
 });

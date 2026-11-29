@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { joinUrl, ProviderError, requestJson } from "./http.js";
-import { groupWordsIntoSegments, toTimeline } from "../chunking.js";
+import { groupWordsForLanguage, toTimeline, type TimedWord } from "../chunking.js";
 import { uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
 
 export const ELEVENLABS_BASE_URL = "https://api.elevenlabs.io";
@@ -40,13 +40,22 @@ export async function transcribeElevenLabs(
   );
   const parsed = Answer.safeParse(raw);
   if (!parsed.success) throw new ProviderError(provider, 200, "unexpected answer shape");
-  // Words come with "spacing" entries between them; keep only words, times in seconds.
-  const words = (parsed.data.words ?? [])
-    .filter((w) => (w.type ?? "word") === "word" && typeof w.start === "number" && typeof w.end === "number")
-    .map((w) => ({ start: w.start as number, end: w.end as number, text: w.text }));
+  // Spacing belongs to the next word's text, never to the speech timeline.
+  // Scribe can also emit a literal space as a "word" in character-tokenized Japanese.
+  const words: TimedWord[] = [];
+  let spacing = "";
+  for (const token of parsed.data.words ?? []) {
+    const type = token.type ?? "word";
+    if ((type === "word" || type === "spacing") && !token.text.trim()) {
+      spacing += token.text;
+    } else if (type === "word" && token.start != null && token.end != null) {
+      words.push({ start: token.start, end: token.end, text: token.text, separatorBefore: spacing || undefined });
+      spacing = "";
+    }
+  }
   input.onProgress?.(1);
   return {
-    segments: toTimeline(groupWordsIntoSegments(words), input.info.durationSec),
+    segments: toTimeline(groupWordsForLanguage(words, parsed.data.language_code, parsed.data.text), input.info.durationSec),
     language: parsed.data.language_code ?? undefined,
     engine: `elevenlabs:${model}`,
     gaps: [],

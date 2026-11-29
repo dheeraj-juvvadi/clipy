@@ -288,27 +288,66 @@ export interface TimedWord {
   end: number;
   text: string;
   speaker?: string;
+  /** Literal whitespace supplied before this token. An empty string means adjacent. */
+  separatorBefore?: string;
 }
 
 const SENTENCE_END = /[.!?…。！？]["'’”)\]}」』）]?$/;
+
+// Providers use both ISO 639-1 and 639-3, sometimes with a region or script subtag.
+const UNSPACED_LANGUAGE = /^(?:ja|jpn|zh|zho|chi|cmn|yue|th|tha|lo|lao|km|khm|my|mya|bur)(?:[-_]|$)/i;
+
+/** Recover only whitespace: every timed word must match the display text in order. */
+function wordsWithTranscriptSpacing(words: TimedWord[], text: string): TimedWord[] | undefined {
+  const aligned: TimedWord[] = [];
+  let offset = 0;
+  for (const word of words) {
+    const token = word.text.trim();
+    if (!token) continue;
+    const gap = offset;
+    while (offset < text.length && /\s/.test(text[offset])) offset++;
+    if (!text.startsWith(token, offset)) return undefined;
+    aligned.push({ ...word, text: token, separatorBefore: text.slice(gap, offset) });
+    offset += token.length;
+  }
+  return text.slice(offset).trim() ? undefined : aligned;
+}
+
+const LATIN_END = /[\p{Script=Latin}\d]\p{M}*[,.;:!?]*$/u;
+const LATIN_START = /^[\p{Script=Latin}\d]/u;
+const SINGLE_LETTER_OR_DIGIT = /^[\p{Script=Latin}\d]$/u;
+
+type WordJoiner = string | ((previous: TimedWord, next: TimedWord) => string);
+
+/** Bare tokens can be Latin words ("GitHub Actions") or individual characters ("80%"). */
+function unspacedSeparator(previous: TimedWord, next: TimedWord): string {
+  if (next.separatorBefore !== undefined) return next.separatorBefore;
+  if (SINGLE_LETTER_OR_DIGIT.test(previous.text) && SINGLE_LETTER_OR_DIGIT.test(next.text)) return "";
+  return LATIN_END.test(previous.text) && LATIN_START.test(next.text) ? " " : "";
+}
+
+/** In unspaced scripts, use a matching display transcript or the separators carried by the tokens. */
+export function groupWordsForLanguage(words: TimedWord[], language?: string | null, transcript?: string | null): RelativeSegment[] {
+  if (!UNSPACED_LANGUAGE.test(language?.trim() ?? "")) return groupWordsIntoSegments(words);
+  const aligned = transcript ? wordsWithTranscriptSpacing(words, transcript) : undefined;
+  return groupWordsIntoSegments(aligned ?? words, unspacedSeparator);
+}
 
 /**
  * Group words into readable segments: break at a speaker change, at a sentence
  * end once a segment has a few seconds in it, at a long pause, or once it runs
  * too long.
  */
-export function groupWordsIntoSegments(words: TimedWord[], joiner = " "): RelativeSegment[] {
+export function groupWordsIntoSegments(words: TimedWord[], joiner: WordJoiner = " "): RelativeSegment[] {
   const segs: RelativeSegment[] = [];
   let cur: TimedWord[] = [];
   let curSpeaker: string | undefined;
   const flush = () => {
     if (cur.length === 0) return;
-    const text = cur
-      .map((w) => w.text.trim())
-      .filter(Boolean)
-      .join(joiner)
-      .replace(/\s+([,.!?;:])/g, "$1")
-      .trim();
+    const joined = typeof joiner === "string"
+      ? cur.map((w) => w.text.trim()).join(joiner).replace(/\s+([,.!?;:])/g, "$1")
+      : cur.map((w, i) => (i ? joiner(cur[i - 1], w) : "") + w.text).join("");
+    const text = joined.trim();
     if (text) {
       segs.push({
         start: cur[0].start,

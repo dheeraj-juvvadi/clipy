@@ -253,12 +253,13 @@ describe("deepgram", () => {
     ]);
   });
 
-  it("falls back to words when there are no utterances", async () => {
+  it.each(["en", undefined])("falls back to English words when there are no utterances (language %s)", async (language) => {
     server = await fakeServer((_req, res) =>
       json(res, {
         results: {
           channels: [
             {
+              detected_language: language,
               alternatives: [
                 {
                   words: [
@@ -275,6 +276,38 @@ describe("deepgram", () => {
     const r = await transcribeDeepgram(await audioInput(1), { apiKey: KEY, baseUrl: server.url, model: "nova-2" });
     expect(r.segments).toEqual([{ startMs: 0, endMs: 800, text: "Hi you." }]);
     expect(r.engine).toBe("deepgram:nova-2");
+  });
+
+  it("joins Japanese word pieces but keeps the space in a Latin name", async () => {
+    const alternative = {
+      transcript: "まず GitHub Actions を 開き ます。 次 に",
+      confidence: 0.99,
+      words: [
+        { word: "まず", punctuated_word: "まず", start: 0.2, end: 0.6 },
+        { word: "github", punctuated_word: "GitHub", start: 0.6, end: 1.2 },
+        { word: "actions", punctuated_word: "Actions", start: 1.2, end: 1.9 },
+        { word: "を", punctuated_word: "を", start: 1.9, end: 2.1 },
+        { word: "開き", punctuated_word: "開き", start: 2.1, end: 2.7 },
+        { word: "ます", punctuated_word: "ます。", start: 2.7, end: 3.4 },
+        { word: "次", punctuated_word: "次", start: 3.45, end: 3.7 },
+        { word: "に", punctuated_word: "に", start: 3.7, end: 3.9 },
+      ],
+    };
+    server = await fakeServer((_req, res) => json(res, { results: { channels: [{ detected_language: "ja", alternatives: [alternative] }] } }));
+    const r = await transcribeDeepgram(await audioInput(4), { apiKey: KEY, baseUrl: server.url });
+    expect(r.segments).toEqual([
+      { startMs: 200, endMs: 3400, text: "まずGitHub Actionsを開きます。" },
+      { startMs: 3450, endMs: 3900, text: "次に" },
+    ]);
+  });
+
+  it("keeps meaningful spaces when the alternative formats Chinese and Latin together", async () => {
+    const transcript = "打开 GitHub CLI。";
+    const words = ["打", "开", "Git", "Hub", "CLI。"].map((word, i) => ({ word, start: i / 5, end: (i + 1) / 5, confidence: 0.99 }));
+    const channel = { detected_language: "zh-CN", alternatives: [{ transcript, words }] };
+    server = await fakeServer((_req, res) => json(res, { results: { channels: [channel] } }));
+    const r = await transcribeDeepgram(await audioInput(1), { apiKey: KEY, baseUrl: server.url });
+    expect(r.segments).toEqual([{ startMs: 0, endMs: 1000, text: transcript }]);
   });
 
   it("reports HTTP errors safely", async () => {
@@ -339,6 +372,7 @@ describe("assemblyai", () => {
           id: "t1",
           status: "completed",
           language_code: "en_us",
+          text: "One two. Three",
           words: [
             { text: "One", start: 100, end: 400 },
             { text: "two.", start: 400, end: 3500 },
@@ -435,6 +469,24 @@ describe("assemblyai", () => {
     expect("speaker" in r.segments[0]).toBe(false);
   });
 
+  it.each([
+    { language: "ja", words: ["次", "は", "GitHub", "Actions", "です。"], text: "次はGitHub Actionsです。" },
+    { language: "th", words: ["สวัสดี", "ครับ", "วันนี้", "อากาศ", "ดี"], text: "สวัสดีครับ วันนี้อากาศดี" },
+    { language: "ko", words: ["화면을", "여세요."], text: "화면을 여세요." },
+  ])("keeps the transcript's word spacing with $language word timings", async ({ language, words, text }) => {
+    server = await fakeServer((req, res) => {
+      if (req.url === "/v2/upload") return json(res, { upload_url: "u" });
+      if (req.method === "POST") return json(res, { id: "t", status: "queued", text: null });
+      return json(res, {
+        id: "t", status: "completed", language_code: language, text, utterances: null,
+        words: words.map((word, i) => ({ text: word, start: 100 + i * 300, end: 400 + i * 300, confidence: 0.99, speaker: null })),
+      });
+    });
+    const r = await transcribeAssemblyAI(await audioInput(2), { apiKey: KEY, baseUrl: server.url }, { pollIntervalMs: 1 });
+    expect(r.segments).toEqual([{ startMs: 100, endMs: 100 + words.length * 300, text }]);
+    expect(r.language).toBe(language);
+  });
+
   it("fails cleanly when the job errors, without the provider's message", async () => {
     server = await fakeServer((req, res) => {
       if (req.url === "/v2/upload") return json(res, { upload_url: "u" });
@@ -453,7 +505,7 @@ describe("assemblyai", () => {
 });
 
 describe("elevenlabs", () => {
-  it("posts multipart with xi-api-key and groups words, skipping spacing", async () => {
+  it("posts multipart with xi-api-key and groups English words, skipping audio events", async () => {
     server = await fakeServer((_req, res) =>
       json(res, {
         language_code: "eng",
@@ -481,6 +533,43 @@ describe("elevenlabs", () => {
     const form = await formData(req);
     expect(form.get("model_id")).toBe("scribe_v2");
     expect((form.get("file") as File).size).toBe(44 + 6 * 32000);
+  });
+
+  it("joins Japanese character tokens, including a literal space inside a Latin name", async () => {
+    const text = "画面でAI Lab。";
+    server = await fakeServer((_req, res) => json(res, {
+      language_code: "jpn", language_probability: 0.99, text,
+      words: Array.from(text, (char, i) => ({
+        type: "word", text: char, start: (i + 1) / 10, end: (i + 2) / 10, speaker_id: "speaker_0",
+      })),
+    }));
+    const r = await transcribeElevenLabs(await audioInput(2), { apiKey: KEY, baseUrl: server.url });
+    expect(r.segments).toEqual([{ startMs: 100, endMs: 1100, text }]);
+    expect(r.language).toBe("jpn");
+  });
+
+  it("keeps Mandarin spacing tokens inside a segment without timing the spaces or audio events", async () => {
+    server = await fakeServer((_req, res) => json(res, {
+      language_code: "zho", text: "使用 D L。(音乐)打开GitHub Actions。",
+      words: [
+        { type: "word", text: "使", start: 0.1, end: 0.2 },
+        { type: "word", text: "用", start: 0.2, end: 0.3 },
+        { type: "spacing", text: " ", start: 0.3, end: 0.4 },
+        { type: "word", text: "D", start: 0.4, end: 0.5 },
+        { type: "spacing", text: " ", start: null, end: null },
+        { type: "word", text: "L。", start: 0.5, end: 0.7 },
+        { type: "audio_event", text: "(音乐)", start: 0.7, end: 2 },
+        { type: "spacing", text: " ", start: 0.7, end: 2 },
+        { type: "word", text: "打开", start: 2, end: 2.3 },
+        { type: "word", text: "GitHub", start: 2.3, end: 2.7 },
+        { type: "word", text: "Actions。", start: 2.7, end: 3 },
+      ],
+    }));
+    const r = await transcribeElevenLabs(await audioInput(3), { apiKey: KEY, baseUrl: server.url });
+    expect(r.segments).toEqual([
+      { startMs: 100, endMs: 700, text: "使用 D L。" },
+      { startMs: 2000, endMs: 3000, text: "打开GitHub Actions。" },
+    ]);
   });
 
   it("reports HTTP errors safely", async () => {
