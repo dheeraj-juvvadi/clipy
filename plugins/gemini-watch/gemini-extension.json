@@ -1,0 +1,5 @@
+{
+  "name": "gemini-watch",
+  "version": "1.0.2",
+  "description": "Watch a YouTube video, a Loom link or a video file and answer questions about it with timestamps, through the Clipy CLI."
+}

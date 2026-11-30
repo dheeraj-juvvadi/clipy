@@ -24,8 +24,19 @@
 //! older macOS, an unsupported language, or a language model the OS has not
 //! downloaded yet (SpeechAnalyzer asks for it in the background, so the next
 //! take can use it).
+//!
+//! Two owners share the one native session. A Local recording owns it for the
+//! length of its take and feeds it from the audio mixer (`push`). Dictation
+//! (`talk.rs`, the Dictate key) owns it for one dictation and feeds it from
+//! its own microphone capture (`push_dictation`). They never run together:
+//! dictation refuses to start while any session runs, and a recording that
+//! starts during a dictation takes the session over (`begin`), so the
+//! recording always gets its live transcript. Every entry point names its
+//! owner, so a recording's `abort()` at the end of its processing job can
+//! never end a dictation, and the mixer can never feed a recording's audio
+//! into a dictation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -213,7 +224,30 @@ pub struct LiveResult {
     pub resume_from_ms: Option<u64>,
 }
 
+/// Who opened the live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A Local recording, fed from the audio mixer.
+    Recording,
+    /// A dictation (the Dictate key), fed from its own microphone capture.
+    Dictation,
+}
+
+impl Owner {
+    fn code(self) -> u8 {
+        match self {
+            Owner::Recording => RECORDING,
+            Owner::Dictation => DICTATION,
+        }
+    }
+}
+
+const NOBODY: u8 = 0;
+const RECORDING: u8 = 1;
+const DICTATION: u8 = 2;
+
 struct Session {
+    owner: Owner,
     tx: SyncSender<Msg>,
     collected: std::sync::Arc<Mutex<Collected>>,
     done: std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -221,9 +255,10 @@ struct Session {
 }
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
+/// The owner of the running session (`NOBODY`, `RECORDING`, `DICTATION`).
 /// Read by the capture pump on every microphone chunk, so the common case
 /// (cloud recording, no live session) costs an atomic load and nothing else.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicU8 = AtomicU8::new(NOBODY);
 
 fn slot() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
@@ -245,14 +280,23 @@ fn take_string(engine: &Engine, raw: *mut std::os::raw::c_char) -> Option<String
 
 /// Opens the first engine that accepts this format. Returns the error of the
 /// last one tried when none does.
-fn open_engine(sample_rate: u32, channels: u16) -> std::result::Result<Engine, String> {
+fn open_engine(owner: Owner, sample_rate: u32, channels: u16) -> std::result::Result<Engine, String> {
     let mut last_error = String::from("no transcription engine is available");
     // The dictionary's words, read fresh for each take so an edit applies to
-    // the next recording. A word with a NUL in it cannot be passed; `clean`
-    // refuses control characters, so this only guards the FFI.
-    let context =
-        std::ffi::CString::new(crate::transcription_dictionary::contextual_strings_json())
-            .unwrap_or_else(|_| c"[]".to_owned());
+    // the next recording, plus the take's names from the screen when that
+    // setting is on. This runs on the feeder thread, so the short wait for
+    // those names (at most 400 ms after the take started) never touches the
+    // capture pump; the queue holds the audio meanwhile. A dictation gets
+    // the saved words only and never waits: it reads no names from the
+    // screen, and the current take's names (a show take still processing)
+    // belong to that take. A word with a NUL in it cannot be passed; `clean`
+    // and `screen_names::accept` refuse control characters, so this only
+    // guards the FFI.
+    let context = match owner {
+        Owner::Recording => crate::transcription_dictionary::live_contextual_strings_json(),
+        Owner::Dictation => crate::transcription_dictionary::saved_contextual_strings_json(),
+    };
+    let context = std::ffi::CString::new(context).unwrap_or_else(|_| c"[]".to_owned());
     for engine in ENGINES {
         // SAFETY: Category 8 — FFI contract. `set_context` copies the
         // NUL-terminated string before returning and keeps no pointer to it.
@@ -279,29 +323,77 @@ fn open_engine(sample_rate: u32, channels: u16) -> std::result::Result<Engine, S
     Err(last_error)
 }
 
-/// True when a live session is running and should be fed.
+/// Hands the current take's phrases to both engines again, for sessions they
+/// open from now on (an SFSpeech rotation). Used when the take's names from
+/// the screen arrive after its session opened. `set_context` copies under
+/// the engine's own lock and never waits on a session, so any thread may
+/// call this. Skipped while a dictation owns the session: the late names
+/// belong to a show take, not to the dictation's next rotation.
+pub fn refresh_context() {
+    if ACTIVE.load(Ordering::Relaxed) == DICTATION {
+        return;
+    }
+    let Ok(context) =
+        std::ffi::CString::new(crate::transcription_dictionary::current_contextual_strings_json())
+    else {
+        return;
+    };
+    for engine in ENGINES {
+        // SAFETY: Category 8 — FFI contract. `set_context` copies the
+        // NUL-terminated string before returning and keeps no pointer to it.
+        unsafe { (engine.set_context)(context.as_ptr()) };
+    }
+}
+
+/// True when a recording's live session is running and the mixer should
+/// feed it. False during a dictation, whose audio comes from elsewhere.
 pub fn is_active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+    ACTIVE.load(Ordering::Relaxed) == RECORDING
+}
+
+/// True while a dictation owns the live session. Turns false when the
+/// dictation finishes or aborts, or when a recording took the session over.
+pub fn dictation_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed) == DICTATION
 }
 
 /// Milliseconds of microphone audio handed to the recognizer so far, for the
 /// progress the Local panel shows while the take is still running.
 pub fn progress_ms() -> u64 {
     let Ok(guard) = slot().lock() else { return 0 };
-    let Some(session) = guard.as_ref() else {
+    let Some(session) = guard.as_ref().filter(|s| s.owner == Owner::Recording) else {
         return 0;
     };
     session.collected.lock().map(|c| c.fed_ms).unwrap_or(0)
 }
 
-/// Starts a live session. Any failure leaves no session behind, so the caller
-/// silently keeps the file-based transcript path.
+/// Starts a recording's live session. Any failure leaves no session behind,
+/// so the caller silently keeps the file-based transcript path. A dictation
+/// that holds the session is aborted first: the recording takes precedence,
+/// and the dictation notices (`dictation_active` turns false).
 pub fn begin() -> Result<()> {
+    begin_as(Owner::Recording)
+}
+
+/// Starts a dictation's live session. Refused while any session runs, so a
+/// dictation never takes a recording's transcript away.
+pub fn begin_dictation() -> Result<()> {
+    begin_as(Owner::Dictation)
+}
+
+fn begin_as(owner: Owner) -> Result<()> {
     let mut guard = slot()
         .lock()
         .map_err(|_| anyhow!("live transcription lock poisoned"))?;
-    if guard.is_some() {
-        return Err(anyhow!("a live transcription session is already running"));
+    match guard.as_ref().map(|s| s.owner) {
+        None => {}
+        Some(Owner::Dictation) if owner == Owner::Recording => {
+            tracing::info!("a recording took live transcription over from a dictation");
+            if let Some(session) = guard.take() {
+                abort_session(session);
+            }
+        }
+        Some(_) => return Err(anyhow!("a live transcription session is already running")),
     }
     let (tx, rx) = sync_channel::<Msg>(QUEUE_DEPTH);
     let collected = std::sync::Arc::new(Mutex::new(Collected::default()));
@@ -311,26 +403,42 @@ pub fn begin() -> Result<()> {
     let join = std::thread::Builder::new()
         .name("clipy-live-stt".into())
         .spawn(move || {
-            feed(rx, feeder_collected, feeder_done);
+            feed(owner, rx, feeder_collected, feeder_done);
         })?;
     *guard = Some(Session {
+        owner,
         tx,
         collected,
         done,
         join: Some(join),
     });
-    ACTIVE.store(true, Ordering::Relaxed);
+    ACTIVE.store(owner.code(), Ordering::Relaxed);
     Ok(())
 }
 
-/// Hands one mic chunk to the feeder. Called from the capture pump, so it never
-/// blocks, never allocates beyond the copy, and never calls into Speech.
+/// Hands one mixed chunk of a recording to the feeder. Called from the capture
+/// pump, so it never blocks, never allocates beyond the copy, and never calls
+/// into Speech.
 pub fn push(samples: &[f32], sample_rate: u32, channels: u16, recording_ms: u64) {
-    if !ACTIVE.load(Ordering::Relaxed) || samples.is_empty() || sample_rate == 0 || channels == 0 {
+    push_as(Owner::Recording, samples, sample_rate, channels, recording_ms);
+}
+
+/// Hands one microphone chunk of a dictation to the feeder, on the
+/// dictation's own clock. Never blocks, like `push`.
+pub fn push_dictation(samples: &[f32], sample_rate: u32, channels: u16, dictation_ms: u64) {
+    push_as(Owner::Dictation, samples, sample_rate, channels, dictation_ms);
+}
+
+fn push_as(owner: Owner, samples: &[f32], sample_rate: u32, channels: u16, recording_ms: u64) {
+    if ACTIVE.load(Ordering::Relaxed) != owner.code()
+        || samples.is_empty()
+        || sample_rate == 0
+        || channels == 0
+    {
         return;
     }
     let Ok(guard) = slot().lock() else { return };
-    let Some(session) = guard.as_ref() else {
+    let Some(session) = guard.as_ref().filter(|s| s.owner == owner) else {
         return;
     };
     match session.tx.try_send(Msg::Audio {
@@ -349,13 +457,26 @@ pub fn push(samples: &[f32], sample_rate: u32, channels: u16, recording_ms: u64)
     }
 }
 
-/// Ends the session and returns `(segments, gaps)` on the recording clock.
-/// Returns `None` when no session was running.
+/// Ends the recording's session and returns its segments and gaps on the
+/// recording clock. Returns `None` when no recording session was running.
 pub fn finish() -> Option<LiveResult> {
+    finish_as(Owner::Recording)
+}
+
+/// Ends the dictation's session, on the dictation's clock. `None` when no
+/// dictation session was running (it never opened, or a recording took it).
+pub fn finish_dictation() -> Option<LiveResult> {
+    finish_as(Owner::Dictation)
+}
+
+fn finish_as(owner: Owner) -> Option<LiveResult> {
     let mut session = {
         let mut guard = slot().lock().ok()?;
+        if guard.as_ref().map(|s| s.owner) != Some(owner) {
+            return None;
+        }
         let taken = guard.take()?;
-        ACTIVE.store(false, Ordering::Relaxed);
+        ACTIVE.store(NOBODY, Ordering::Relaxed);
         taken
     };
     // Queue the sentinel; a full queue means the feeder is still draining, so
@@ -403,21 +524,40 @@ pub fn finish() -> Option<LiveResult> {
     })
 }
 
-/// Abandons a session without waiting for its result (cancel or discard).
+/// Abandons a recording's session without waiting for its result (cancel or
+/// discard, or the end of its processing job). Leaves a dictation alone.
 pub fn abort() {
+    abort_as(Owner::Recording);
+}
+
+/// Abandons a dictation's session (Esc, an accidental tap, a failed start).
+pub fn abort_dictation() {
+    abort_as(Owner::Dictation);
+}
+
+fn abort_as(owner: Owner) {
     let Ok(mut guard) = slot().lock() else { return };
-    if let Some(mut session) = guard.take() {
-        ACTIVE.store(false, Ordering::Relaxed);
-        drop(session.tx);
-        // SAFETY: Category 8 — FFI contract. Cancels the task and clears the
-        // native session; both engines are safe to close with none open, so
-        // this does not need to know which one the feeder picked.
-        for engine in ENGINES {
-            unsafe { (engine.close)() };
-        }
-        if let Some(join) = session.join.take() {
-            let _ = join.join();
-        }
+    if guard.as_ref().map(|s| s.owner) != Some(owner) {
+        return;
+    }
+    if let Some(session) = guard.take() {
+        abort_session(session);
+    }
+}
+
+/// Tears one session down. The caller holds the slot lock and has taken the
+/// session out of it.
+fn abort_session(mut session: Session) {
+    ACTIVE.store(NOBODY, Ordering::Relaxed);
+    drop(session.tx);
+    // SAFETY: Category 8 — FFI contract. Cancels the task and clears the
+    // native session; both engines are safe to close with none open, so
+    // this does not need to know which one the feeder picked.
+    for engine in ENGINES {
+        unsafe { (engine.close)() };
+    }
+    if let Some(join) = session.join.take() {
+        let _ = join.join();
     }
 }
 
@@ -513,6 +653,7 @@ fn fail_session(collected: &Mutex<Collected>, anchors: &[(u64, u64)], session_st
 }
 
 fn feed(
+    owner: Owner,
     rx: Receiver<Msg>,
     collected: std::sync::Arc<Mutex<Collected>>,
     done: std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -567,7 +708,7 @@ fn feed(
                     format = None;
                 }
                 if format.is_none() {
-                    match open_engine(sample_rate, channels) {
+                    match open_engine(owner, sample_rate, channels) {
                         Ok(engine) => open = Some(engine),
                         Err(error) => {
                             note(format!("Live transcription could not start: {error}"));
@@ -793,5 +934,24 @@ mod tests {
         let anchors = vec![(0, 2_400)];
         assert_eq!(map_stream_ms(&anchors, 0), 2_400);
         assert_eq!(map_stream_ms(&anchors, 1_000), 3_400);
+    }
+
+    #[test]
+    fn a_dictation_session_is_invisible_to_the_recording_entry_points() {
+        // No audio is pushed, so the feeder never opens a native session and
+        // this needs no speech daemon.
+        begin_dictation().unwrap();
+        assert!(dictation_active());
+        assert!(!is_active(), "the mixer must not feed a dictation");
+        assert!(begin_dictation().is_err());
+        // The recording's teardown calls leave the dictation alone.
+        assert!(finish().is_none());
+        abort();
+        assert!(dictation_active());
+        assert_eq!(progress_ms(), 0);
+        let result = finish_dictation().expect("the dictation's own result");
+        assert!(!result.usable, "no audio reached the recognizer");
+        assert!(!dictation_active());
+        assert!(finish_dictation().is_none());
     }
 }

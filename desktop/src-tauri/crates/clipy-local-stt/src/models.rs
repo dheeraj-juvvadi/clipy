@@ -26,18 +26,46 @@ use crate::CancelToken;
 pub enum LocalModelId {
     /// NVIDIA Parakeet TDT-CTC 110M, English only, int8, run as a CTC model.
     EnglishFast,
+    /// The same Parakeet 110M exported as a transducer, so it can take the
+    /// user's dictionary as sherpa-onnx hotwords. The Mac app's English
+    /// fallback where the Neural Engine model cannot run. Its own folder
+    /// (`english-words`): the CLI's `english-fast` download stays untouched,
+    /// and the TS package and the CLI do not know it.
+    EnglishWords,
     /// OpenAI Whisper base, about 99 languages, int8.
     Multilingual,
+    /// OpenAI Whisper small, about 99 languages, ggml q5_1, run through
+    /// whisper.cpp (the `whisper` feature). The one model that takes the
+    /// user's dictionary as a prompt. The Mac app's only; the TS package and
+    /// the CLI do not know it, and its folder (`whisper-small`) is its own.
+    WhisperSmall,
+    /// NVIDIA Parakeet TDT 0.6B v2, English only, int8 transducer on the CPU.
+    /// The Windows app's default (the Mac runs the same model on the Neural
+    /// Engine instead). Takes the dictionary as hotwords like
+    /// `english-words`. Its folder (`parakeet-en`) is its own; the TS package
+    /// and the CLI do not know it.
+    ParakeetEn,
 }
 
 impl LocalModelId {
-    pub const ALL: [LocalModelId; 2] = [LocalModelId::EnglishFast, LocalModelId::Multilingual];
+    pub const ALL: [LocalModelId; 5] = [
+        LocalModelId::EnglishFast,
+        LocalModelId::EnglishWords,
+        LocalModelId::Multilingual,
+        LocalModelId::WhisperSmall,
+        LocalModelId::ParakeetEn,
+    ];
 
-    /// The id shared with the TS package and the CLI (`english-fast`, `multilingual`).
+    /// The id shared with the TS package and the CLI (`english-fast`,
+    /// `multilingual`); `english-words`, `whisper-small` and `parakeet-en`
+    /// exist in this crate only.
     pub fn as_str(self) -> &'static str {
         match self {
             LocalModelId::EnglishFast => "english-fast",
+            LocalModelId::EnglishWords => "english-words",
             LocalModelId::Multilingual => "multilingual",
+            LocalModelId::WhisperSmall => "whisper-small",
+            LocalModelId::ParakeetEn => "parakeet-en",
         }
     }
 
@@ -48,7 +76,39 @@ impl LocalModelId {
     pub fn spec(self) -> &'static LocalModel {
         match self {
             LocalModelId::EnglishFast => &ENGLISH_FAST,
+            LocalModelId::EnglishWords => &ENGLISH_WORDS,
             LocalModelId::Multilingual => &MULTILINGUAL,
+            LocalModelId::WhisperSmall => &WHISPER_SMALL,
+            LocalModelId::ParakeetEn => &PARAKEET_EN,
+        }
+    }
+
+    /// Whether this build can run the model: sherpa-onnx models need the
+    /// `local` feature, `whisper-small` the `whisper` feature. A model this
+    /// build cannot run should not be offered for download.
+    pub fn engine_available(self) -> bool {
+        match self {
+            LocalModelId::EnglishFast
+            | LocalModelId::EnglishWords
+            | LocalModelId::Multilingual
+            | LocalModelId::ParakeetEn => cfg!(feature = "local"),
+            LocalModelId::WhisperSmall => cfg!(feature = "whisper"),
+        }
+    }
+
+    /// Whether the model reads the dictionary words passed to
+    /// [`crate::transcribe_local_with_words`]: `english-words` and
+    /// `parakeet-en` as hotwords.
+    /// `whisper-small` reads them as its prompt only while
+    /// `whisper_engine::WHISPER_DICTIONARY_PROMPT` is on (off: the
+    /// 2026-11-29 benchmark measured the prompt rewriting 9% of the words
+    /// that were not dictionary words). The others ignore them (the caller's
+    /// spelling pass still applies).
+    pub fn takes_words(self) -> bool {
+        match self {
+            LocalModelId::EnglishWords | LocalModelId::ParakeetEn => true,
+            LocalModelId::WhisperSmall => crate::whisper_engine::WHISPER_DICTIONARY_PROMPT,
+            LocalModelId::EnglishFast | LocalModelId::Multilingual => false,
         }
     }
 }
@@ -118,6 +178,49 @@ static ENGLISH_FAST: LocalModel = LocalModel {
     }],
 };
 
+// The same 110M model as ENGLISH_FAST, exported with its transducer head
+// (108 MB download). Decoded with beam search when a word list is given, which
+// is what lets it prefer the user's dictionary words; same 180 s piece limit.
+// On the 2026-11-29 benchmark (9 English recordings, 92 dictionary words) it
+// matched english-fast's accuracy and, with the spelling pass, got 76% of the
+// dictionary words right without hotwords (english-fast 64%), 94% with them.
+static ENGLISH_WORDS: LocalModel = LocalModel {
+    id: "english-words",
+    label: "Parakeet English, small (TDT 110M)",
+    license: "CC-BY-4.0",
+    attribution: "NVIDIA Parakeet TDT-CTC 110M (https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), CC-BY-4.0, transducer head converted to ONNX int8 by the sherpa-onnx project",
+    version: "parakeet-tdt-transducer-110m-en-int8-1",
+    size_bytes: 108_035_095,
+    files: &[ModelFile {
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2",
+        sha256: "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b",
+        path: "parakeet-transducer.tar.bz2",
+        bytes: 108_035_095,
+        archive: Some(&[
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8/encoder.int8.onnx",
+                path: "encoder.int8.onnx",
+                sha256: "0f35509ddeb9b39002fb077d979a9fe74f06eb0bc4dd5c34f512f82e5111d657",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8/decoder.int8.onnx",
+                path: "decoder.int8.onnx",
+                sha256: "f7c331c5504c2e593c76ed22b728e3f554af6c4a383dde862e719ced08b1da19",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8/joiner.int8.onnx",
+                path: "joiner.int8.onnx",
+                sha256: "bf7dff69e9f2cdbe9943d70da358f38b361c115ba0105bae7e908e0d6ec782f6",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8/tokens.txt",
+                path: "tokens.txt",
+                sha256: "450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10",
+            },
+        ]),
+    }],
+};
+
 // Pinned to a Hugging Face commit so the bytes behind the URL cannot change
 // under the checksum. Base rather than tiny: tiny is a third smaller but
 // noticeably worse outside English. Whisper reads at most 30 s at a time.
@@ -151,6 +254,73 @@ static MULTILINGUAL: LocalModel = LocalModel {
             archive: None,
         },
     ],
+};
+
+// whisper.cpp's own ggml conversion, pinned to a Hugging Face commit of
+// ggerganov/whisper.cpp (the checksum is the file's LFS oid there). Small
+// rather than base or large-v3-turbo: on a 65 s test with 14 names, a prompt
+// listing them took small from 10 to 27 of 30 names right (turbo 8 to 25), at
+// about a third of turbo's time and download. q5_1 is 39% of the f16 file.
+static WHISPER_SMALL: LocalModel = LocalModel {
+    id: "whisper-small",
+    label: "All languages (Whisper small)",
+    license: "MIT",
+    attribution: "OpenAI Whisper small (https://github.com/openai/whisper), MIT, converted to ggml q5_1 by the whisper.cpp project (https://huggingface.co/ggerganov/whisper.cpp)",
+    version: "whisper-small-q5_1-1",
+    size_bytes: 190_085_487,
+    files: &[ModelFile {
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        path: "ggml-small-q5_1.bin",
+        bytes: 190_085_487,
+        archive: None,
+    }],
+};
+
+// NVIDIA Parakeet TDT 0.6B v2 as the sherpa-onnx project's int8 transducer
+// export (482 MB download, 661 MB unpacked). The Windows app's default: on
+// the 2026-11-29 benchmark v2 had the lowest word error rate of every model
+// tried (7.1%, against 9.0 to 9.3% for the 110M models). Measured 2026-11-30
+// on a 4-core x86 Linux box: 0.13x real time on 2 threads for 30 s of speech
+// (a 10 s dictation in about 1.3 s), 0.09x on 4 threads. Long pieces drop
+// words: on a 5-minute reading, 130 s pieces lost 190 of 812 words and one
+// 300 s pass lost about 100, while 20 to 60 s pieces were all complete, so
+// pieces stay at 30 s or less (`local::chunking_for`).
+static PARAKEET_EN: LocalModel = LocalModel {
+    id: "parakeet-en",
+    label: "Parakeet English (TDT 0.6B v2)",
+    license: "CC-BY-4.0",
+    attribution: "NVIDIA Parakeet TDT 0.6B v2 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), CC-BY-4.0, converted to ONNX int8 by the sherpa-onnx project",
+    version: "parakeet-tdt-0.6b-v2-int8-1",
+    size_bytes: 482_440_461,
+    files: &[ModelFile {
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+        sha256: "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714",
+        path: "parakeet-tdt-0.6b-v2.tar.bz2",
+        bytes: 482_440_461,
+        archive: Some(&[
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx",
+                path: "encoder.int8.onnx",
+                sha256: "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx",
+                path: "decoder.int8.onnx",
+                sha256: "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx",
+                path: "joiner.int8.onnx",
+                sha256: "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428",
+            },
+            ArchiveMember {
+                name: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/tokens.txt",
+                path: "tokens.txt",
+                sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+            },
+        ]),
+    }],
 };
 
 const MARKER: &str = ".installed.json";
@@ -922,6 +1092,109 @@ mod tests {
             Some(LocalModelId::Multilingual)
         );
         assert!(default_model_dir().ends_with("clipy-local/models"));
+    }
+
+    #[test]
+    fn english_words_is_the_transducer_archive_in_its_own_folder() {
+        let m = LocalModelId::EnglishWords.spec();
+        assert_eq!(m.id, "english-words");
+        assert_eq!(
+            LocalModelId::parse("english-words"),
+            Some(LocalModelId::EnglishWords)
+        );
+        assert_eq!(m.files.len(), 1);
+        assert_eq!(m.files[0].bytes, m.size_bytes);
+        let names: Vec<&str> = model_file_paths(LocalModelId::EnglishWords, Path::new("/m"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "encoder.int8.onnx",
+                "decoder.int8.onnx",
+                "joiner.int8.onnx",
+                "tokens.txt"
+            ]
+        );
+        assert_eq!(
+            LocalModelId::EnglishWords.engine_available(),
+            cfg!(feature = "local")
+        );
+    }
+
+    #[test]
+    fn parakeet_en_is_the_0_6b_transducer_archive_in_its_own_folder() {
+        let m = LocalModelId::ParakeetEn.spec();
+        assert_eq!(m.id, "parakeet-en");
+        assert_eq!(
+            LocalModelId::parse("parakeet-en"),
+            Some(LocalModelId::ParakeetEn)
+        );
+        assert_eq!(m.files.len(), 1);
+        assert_eq!(m.files[0].bytes, m.size_bytes);
+        assert!(m.files[0]
+            .url
+            .ends_with("/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"));
+        let members = m.files[0].archive.expect("an archive");
+        assert!(members.iter().all(|member| member.sha256.len() == 64
+            && member
+                .name
+                .starts_with("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/")));
+        let names: Vec<&str> = model_file_paths(LocalModelId::ParakeetEn, Path::new("/m"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "encoder.int8.onnx",
+                "decoder.int8.onnx",
+                "joiner.int8.onnx",
+                "tokens.txt"
+            ]
+        );
+        assert!(LocalModelId::ParakeetEn.takes_words());
+        assert_eq!(
+            LocalModelId::ParakeetEn.engine_available(),
+            cfg!(feature = "local")
+        );
+    }
+
+    #[test]
+    fn whisper_small_is_one_pinned_file_in_its_own_folder() {
+        let w = LocalModelId::WhisperSmall.spec();
+        assert_eq!(w.id, LocalModelId::WhisperSmall.as_str());
+        assert_eq!(
+            LocalModelId::parse("whisper-small"),
+            Some(LocalModelId::WhisperSmall)
+        );
+        assert_eq!(w.files.len(), 1);
+        assert_eq!(w.files[0].bytes, w.size_bytes);
+        assert!(w.files[0]
+            .url
+            .contains("/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/"));
+        assert_eq!(w.files[0].sha256.len(), 64);
+        // Every id names its own folder, so no model overwrites another's files.
+        let mut ids: Vec<&str> = LocalModelId::ALL.iter().map(|m| m.spec().id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), LocalModelId::ALL.len());
+        assert_eq!(
+            LocalModelId::WhisperSmall.takes_words(),
+            crate::whisper_engine::WHISPER_DICTIONARY_PROMPT
+        );
+        assert!(
+            !LocalModelId::WhisperSmall.takes_words(),
+            "prompt off by default"
+        );
+        assert!(LocalModelId::EnglishWords.takes_words());
+        assert!(!LocalModelId::EnglishFast.takes_words());
+        assert!(!LocalModelId::Multilingual.takes_words());
+        assert_eq!(
+            LocalModelId::WhisperSmall.engine_available(),
+            cfg!(feature = "whisper")
+        );
     }
 
     #[test]

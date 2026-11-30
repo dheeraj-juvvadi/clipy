@@ -114,6 +114,113 @@ fn openai_compatible_splits_large_audio_and_merges_offsets() {
     assert!(reqs.iter().all(|r| r.body.len() < max as usize + 2048));
 }
 
+/// A 25 s recording with pauses near 10 s and 20 s, sent as three pieces of
+/// at most 12 s. `status_for` gets the request number (from 1) and returns
+/// the HTTP status to answer it with.
+fn three_pieces(
+    status_for: impl Fn(usize) -> u16 + Send + Sync + 'static,
+    cancel: &CancelToken,
+) -> (crate::error::Result<Transcript>, usize) {
+    let sent = AtomicUsize::new(0);
+    let server = TestServer::start(move |_| {
+        let status = status_for(sent.fetch_add(1, Ordering::SeqCst) + 1);
+        if status != 200 {
+            return Reply::bytes(status, b"BODY".to_vec());
+        }
+        Reply::json(
+            200,
+            json!({ "segments": [{ "start": 0.5, "end": 1.5, "text": "piece" }] }),
+        )
+    });
+    let pcm = audio(25.0, &[(9.0, 10.5), (19.0, 20.5)]);
+    let input = AudioInput::new(&pcm, cancel);
+    let max = 44 + 32_000 * 12;
+    let result = openai::transcribe(&input, &server.base(), KEY, "m", Some(max));
+    (result, server.requests().len())
+}
+
+#[test]
+fn a_failed_piece_becomes_a_gap_and_the_rest_are_kept() {
+    let (result, requests) = three_pieces(|n| if n == 2 { 500 } else { 200 }, &CancelToken::new());
+    let t = result.unwrap();
+    assert_eq!(requests, 3);
+    let starts: Vec<u64> = t.segments.iter().map(|s| s.start_ms).collect();
+    assert_eq!(starts, vec![500, 20_250]);
+    assert_eq!(
+        t.gaps,
+        vec![Gap {
+            start_ms: 9_750,
+            end_ms: 19_750,
+            reason: "openai-compatible transcription failed (HTTP 500)".into()
+        }]
+    );
+    assert!(!t.gaps[0].reason.contains(KEY) && !t.gaps[0].reason.contains("BODY"));
+}
+
+#[test]
+fn a_wrong_setting_on_a_piece_ends_the_run() {
+    for status in [401, 403, 404, 413] {
+        let (result, requests) = three_pieces(
+            move |n| if n == 2 { status } else { 200 },
+            &CancelToken::new(),
+        );
+        match result.unwrap_err() {
+            SttError::Provider(e) => assert_eq!(e.status, Some(status)),
+            other => panic!("{other}"),
+        }
+        assert_eq!(requests, 2, "HTTP {status} stops before the third piece");
+    }
+}
+
+#[test]
+fn a_400_ends_the_run_only_before_any_piece_has_worked() {
+    let (result, requests) = three_pieces(|_| 400, &CancelToken::new());
+    let e = result.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "openai-compatible transcription failed (HTTP 400)"
+    );
+    assert_eq!(requests, 1);
+
+    let (result, requests) = three_pieces(|n| if n == 2 { 400 } else { 200 }, &CancelToken::new());
+    let t = result.unwrap();
+    assert_eq!(requests, 3);
+    assert_eq!(t.segments.len(), 2);
+    assert_eq!((t.gaps[0].start_ms, t.gaps[0].end_ms), (9_750, 19_750));
+}
+
+#[test]
+fn every_piece_failing_rejects_with_the_first_error() {
+    let (result, requests) = three_pieces(|n| if n == 1 { 503 } else { 500 }, &CancelToken::new());
+    let e = result.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "openai-compatible transcription failed (HTTP 503)"
+    );
+    assert_no_secret(&e);
+    assert_eq!(requests, 3);
+}
+
+#[test]
+fn a_cancel_during_a_failing_piece_is_a_cancel_not_a_gap() {
+    let cancel = CancelToken::new();
+    let c = cancel.clone();
+    // The last piece, so no later piece is there to notice the cancel.
+    let (result, requests) = three_pieces(
+        move |n| {
+            if n == 3 {
+                c.cancel();
+                500
+            } else {
+                200
+            }
+        },
+        &cancel,
+    );
+    assert!(matches!(result, Err(SttError::Cancelled)));
+    assert_eq!(requests, 3);
+}
+
 #[test]
 fn plain_text_answer_becomes_one_segment() {
     let server = TestServer::start(|_| Reply::json(200, json!({ "text": " just text " })));
@@ -239,7 +346,8 @@ fn deepgram_posts_wav_and_reads_utterances_or_words() {
             )
         }
     });
-    let pcm = audio(2.0, &[]);
+    // Long enough for every word below: segments are clamped to the audio.
+    let pcm = audio(3.0, &[]);
     let config = ProviderConfig::Deepgram {
         api_key: KEY.into(),
         model: None,
@@ -256,13 +364,71 @@ fn deepgram_posts_wav_and_reads_utterances_or_words() {
         Some(format!("Token {KEY}").as_str())
     );
     assert_eq!(r.header("content-type"), Some("audio/wav"));
-    assert_eq!(r.body.len(), 44 + 2 * 32_000);
+    assert_eq!(r.body.len(), 44 + 3 * 32_000);
     assert_eq!(&r.body[..4], b"RIFF");
 
     use_words.store(1, Ordering::SeqCst);
     let t = transcribe_with_provider(&pcm, &config, &CancelToken::new()).unwrap();
     let texts: Vec<&str> = t.segments.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(texts, vec!["Hello", "again"]);
+}
+
+#[test]
+fn whole_file_providers_keep_segments_inside_the_recording() {
+    // A 4 s recording; each provider answers with times before 0 and past the end.
+    let server = TestServer::start(|r| {
+        if r.url.starts_with("/v1/listen") {
+            Reply::json(
+                200,
+                json!({ "results": {
+                    "utterances": [
+                        { "start": -0.2, "end": 1.0, "transcript": "early" },
+                        { "start": 1.0, "end": 99.0, "transcript": "long tail" },
+                        { "start": 30.0, "end": 30.0, "transcript": "Thank you." }
+                    ],
+                    "channels": [{ "alternatives": [{ "transcript": "x" }] }]
+                }}),
+            )
+        } else {
+            Reply::json(
+                200,
+                json!({ "language_code": "en", "words": [
+                    { "type": "word", "text": "hi", "start": 0.1, "end": 0.5 },
+                    { "type": "word", "text": "there.", "start": 0.6, "end": 50.0 }
+                ]}),
+            )
+        }
+    });
+    let pcm = audio(4.0, &[]);
+    let configs = [
+        ProviderConfig::Deepgram {
+            api_key: KEY.into(),
+            model: None,
+            base_url: Some(server.base()),
+        },
+        ProviderConfig::ElevenLabs {
+            api_key: KEY.into(),
+            model: None,
+            base_url: Some(server.base()),
+        },
+    ];
+    for config in &configs {
+        let t = transcribe_with_provider(&pcm, config, &CancelToken::new()).unwrap();
+        assert!(!t.segments.is_empty(), "{}", t.engine);
+        for s in &t.segments {
+            assert!(
+                s.end_ms <= 4000 && s.start_ms <= s.end_ms,
+                "{}: {:?}",
+                t.engine,
+                s
+            );
+        }
+        assert!(
+            t.segments.iter().all(|s| s.text != "Thank you."),
+            "{}",
+            t.engine
+        );
+    }
 }
 
 #[test]
@@ -450,6 +616,39 @@ fn gemini_sends_inline_audio_and_validates_the_answer() {
     assert_eq!(
         e.to_string(),
         "gemini transcription failed (HTTP 200): the answer did not match the transcript format"
+    );
+}
+
+#[test]
+fn gemini_keeps_the_other_pieces_when_one_answer_is_unusable() {
+    let sent = AtomicUsize::new(0);
+    let server = TestServer::start(move |_| {
+        let text = if sent.fetch_add(1, Ordering::SeqCst) == 1 {
+            "{\"segments\":[{\"start\":1}]}"
+        } else {
+            "{\"language\":\"es\",\"segments\":[{\"start\":0.5,\"end\":1.5,\"text\":\"Hola\"}]}"
+        };
+        Reply::json(
+            200,
+            json!({ "candidates": [{ "content": { "parts": [{ "text": text }] } }] }),
+        )
+    });
+    let pcm = audio(25.0, &[(9.0, 10.5), (19.0, 20.5)]);
+    let cancel = CancelToken::new();
+    let input = AudioInput::new(&pcm, &cancel);
+    let t =
+        gemini::transcribe(&input, KEY, None, Some(&server.base()), Some((12.0, 10.0))).unwrap();
+    assert_eq!(server.requests().len(), 3);
+    let starts: Vec<u64> = t.segments.iter().map(|s| s.start_ms).collect();
+    assert_eq!(starts, vec![500, 20_250]);
+    assert_eq!(t.language.as_deref(), Some("es"));
+    assert_eq!(
+        t.gaps,
+        vec![Gap {
+            start_ms: 9_750,
+            end_ms: 19_750,
+            reason: "gemini transcription failed (HTTP 200): the answer did not match the transcript format".into()
+        }]
     );
 }
 

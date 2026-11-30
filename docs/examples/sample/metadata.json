@@ -1,0 +1,32 @@
+{
+  "recording_id": "2026-11-29-145827",
+  "edition": "clipy-cli",
+  "mode": "local",
+  "compiler": "clipy 0.21.0 --local",
+  "mediaType": "video/mp4",
+  "title": "Screen recording",
+  "createdAt": "2026-11-29T09:29:02.411Z",
+  "createdAtMs": 1795944542411,
+  "origin": {
+    "kind": "capture"
+  },
+  "capture": {
+    "x": 0,
+    "y": 0,
+    "width": 1920,
+    "height": 1080,
+    "output_width": 1920,
+    "output_height": 1080
+  },
+  "duration_ms": 30000,
+  "transcription": {
+    "engine": "none (the recording has no audio track)",
+    "language": null,
+    "failed": null
+  },
+  "planner": {
+    "used": "rules",
+    "model": null,
+    "fallback": null
+  }
+}

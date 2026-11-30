@@ -18,6 +18,7 @@
     "screenshot-editor",
     "onboarding",
     "whats-new",
+    "settings",
     "viewer-*"
   ],
   "permissions": [

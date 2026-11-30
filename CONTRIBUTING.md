@@ -75,6 +75,8 @@ pnpm run typecheck
 pnpm test
 ```
 
+If Windows PowerShell blocks `pnpm` because it is running the `pnpm.ps1` shim, use `pnpm.cmd` for the same commands.
+
 The capture package's real-recording tests run only on Linux with Xvfb and an
 ffmpeg that has x11grab and libx264 (`sudo apt-get install ffmpeg xvfb xauth
 libxtst6`); elsewhere they are skipped and the rest of the suite still runs.
@@ -82,6 +84,48 @@ The transcription tests that generate or process media also need ffmpeg. They
 skip when it is unavailable; pure and stub-server tests still run. Set
 `CLIPY_FFMPEG` to the full path of a custom ffmpeg executable to use it for
 both test fixtures and transcription. The other package tests run anywhere.
+
+To check that the transcription audio tests can see FFmpeg, run this from the
+repository root:
+
+```bash
+pnpm --filter @clipy/transcribe test test/audio.test.ts
+```
+
+If Vitest reports skipped tests in this file, check that `ffmpeg -version`
+works in the same shell. If FFmpeg is installed outside `PATH`, rerun with
+its full path (macOS or Linux):
+
+```bash
+CLIPY_FFMPEG="/absolute/path/to/ffmpeg" pnpm --filter @clipy/transcribe test test/audio.test.ts
+```
+
+In PowerShell, set `$env:CLIPY_FFMPEG = 'C:\path\to\ffmpeg.exe'` before running
+the test command. The unreadable-file test still skips on Windows and when
+running as root, since it relies on Unix file permissions.
+
+For a ready-to-use Linux development environment, open this repository in GitHub Codespaces or VS Code with the Dev Containers extension and select **Reopen in Container**. The development container uses Node.js 24, enables Corepack to select the pnpm version specified in `package.json`, and installs the Linux dependencies required for capture tests, including ffmpeg, Xvfb, xauth, libxtst6 and Python 3. Dependencies are installed automatically when the container is created.
+
+### Troubleshooting
+
+- **pnpm has the wrong version.** The root `package.json` pins `pnpm@10.18.0`,
+  so `pnpm --version` should print `10.18.0`. If it prints another version,
+  run `corepack enable`, open a new terminal, then check with
+  `corepack pnpm --version`; it should print `10.18.0`.
+- **Node.js is too old.** With Node.js `v18.20.8`, pnpm prints:
+  `WARN Unsupported engine: wanted: {"node":">=20.19"} (current: {"node":"v18.20.8","pnpm":"10.18.0"})`.
+  Install Node.js 20.19 or newer, open a new terminal, confirm with
+  `node --version`, then retry the install.
+- **ffmpeg is missing.** Transcription tests that need media processing are
+  skipped, and using transcription on a media file reports:
+  `ffmpeg was not found. Install ffmpeg (https://ffmpeg.org/download.html) and make sure it is on your PATH, or set CLIPY_FFMPEG to its full path.`
+  Install ffmpeg and confirm `ffmpeg -version` works, or set `CLIPY_FFMPEG`
+  to the full path of `ffmpeg` (on Windows, `ffmpeg.exe`).
+- **Linux capture tests are skipped.** When a prerequisite is missing, Vitest
+  marks `Linux capture on a virtual display` as skipped; the suite does not
+  print a separate Xvfb error. It runs only on Linux with Xvfb and an ffmpeg
+  build that includes `x11grab` and `libx264`. Install the prerequisites with
+  `sudo apt-get install ffmpeg xvfb xauth libxtst6`, then rerun `pnpm test`.
 
 `packages/moments/src/generated/` is generated from the code the hosted
 Clipy uses, so both pick moments the same way. Propose changes to it in a
@@ -91,10 +135,12 @@ next sync keeps it.
 ## Desktop app
 
 You need Rust 1.88 or newer, Node.js 20.19 or newer and pnpm. On macOS, Xcode or
-the Command Line Tools. On Windows, use Visual Studio Build Tools 2022 with the
-Desktop development with C++ workload, LLVM 18.1.8 and the pinned shared
-FFmpeg 7 build with `FFMPEG_DIR` pointing at it. The exact PowerShell setup and
-troubleshooting notes are in [desktop/README.md](desktop/README.md).
+the Command Line Tools (the desktop scripts automatically use
+`desktop/scripts/xcodebuild-cidre-shims.sh` when full Xcode is not installed).
+On Windows, use Visual Studio Build Tools 2022 with the Desktop development
+with C++ workload, LLVM 18.1.8 and the pinned shared FFmpeg 7 build with
+`FFMPEG_DIR` pointing at it. The exact PowerShell setup and troubleshooting
+notes are in [desktop/README.md](desktop/README.md).
 
 ```bash
 cd desktop

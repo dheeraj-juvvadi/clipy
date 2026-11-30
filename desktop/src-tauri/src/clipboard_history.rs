@@ -278,7 +278,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The window that had focus before the picker opened, so the chosen item
 /// goes back to it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PasteTarget {
     #[cfg(target_os = "macos")]
     Pid(i32),
@@ -719,6 +719,11 @@ mod platform {
         Ok(())
     }
 
+    pub fn own_app_frontmost() -> bool {
+        // SAFETY: no arguments.
+        unsafe { clipy_frontmost_pid() as u32 == std::process::id() }
+    }
+
     pub fn current_target() -> Option<PasteTarget> {
         // SAFETY: as above.
         let pid = unsafe { clipy_frontmost_pid() };
@@ -886,6 +891,20 @@ mod platform {
 
     pub fn can_paste() -> bool {
         true
+    }
+
+    /// Whether the foreground window is one of Clipy's own.
+    pub fn own_app_frontmost() -> bool {
+        // SAFETY: reads the foreground window and its owning process id.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid == std::process::id()
+        }
     }
 
     pub fn is_frontmost(target: PasteTarget) -> bool {
@@ -1451,22 +1470,40 @@ pub(crate) fn frontmost_target() -> Option<PasteTarget> {
     platform::current_target()
 }
 
+/// What `paste_text_reporting` managed to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteReport {
+    /// The text reached the clipboard.
+    pub clipboard_written: bool,
+    /// Clipy may press keys in other apps (Accessibility on macOS).
+    pub can_paste: bool,
+    /// ⌘V / Ctrl+V was sent to the target (or to the frontmost app).
+    pub keystroke_sent: bool,
+}
+
 /// Puts `text` on the clipboard and presses ⌘V / Ctrl+V in `target`, or in
-/// whatever is frontmost when there is none. False when the text is only on
-/// the clipboard: no Accessibility permission, or the app could not be
-/// brought back.
-pub(crate) async fn paste_text_into(app: &AppHandle, text: &str, target: Option<PasteTarget>) -> bool {
+/// whatever is frontmost when there is none, saying which step stopped it.
+/// The text stays on the clipboard afterwards either way (nothing is
+/// restored), so a paste that did not land can still be pasted by hand.
+pub(crate) async fn paste_text_reporting(
+    app: &AppHandle,
+    text: &str,
+    target: Option<PasteTarget>,
+) -> PasteReport {
+    let mut report = PasteReport::default();
     if let Err(err) = app.clipboard().write_text(text.to_string()) {
         tracing::warn!("paste text could not reach the clipboard: {err:#}");
-        return false;
+        return report;
     }
+    report.clipboard_written = true;
     if !platform::can_paste() {
-        return false;
+        return report;
     }
+    report.can_paste = true;
     if let Some(target) = target {
         if !platform::is_frontmost(target) {
             if !platform::activate(target) {
-                return false;
+                return report;
             }
             // Activation is asynchronous; a keystroke sent before the other
             // app is frontmost lands nowhere.
@@ -1477,13 +1514,27 @@ pub(crate) async fn paste_text_into(app: &AppHandle, text: &str, target: Option<
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             if !platform::is_frontmost(target) {
-                return false;
+                return report;
             }
         }
     }
     // A beat for the app to make its text field key again.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    platform::post_paste()
+    report.keystroke_sent = platform::post_paste();
+    report
+}
+
+/// Brings `target` to the front, as the picker does after a paste.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn activate_target(target: PasteTarget) -> bool {
+    platform::activate(target)
+}
+
+/// Whether one of Clipy's own windows is the frontmost app's, which
+/// `frontmost_target` reports as `None`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn clipy_is_frontmost() -> bool {
+    platform::own_app_frontmost()
 }
 
 /// Esc: close without pasting, back in the app the user was typing in.
@@ -1770,16 +1821,24 @@ mod tests {
         history.record("kept".into(), None);
         let reloaded = ClipboardHistory::load(Some(path), true);
         assert_eq!(texts(&reloaded.snapshot()), ["kept"]);
-        // A failed write leaves the entries in place.
-        let blocked = ClipboardHistory::load(Some(dir.path().join("missing").join("x").join(FILE_NAME)), true);
-        blocked.entries.lock().push(ClipEntry { id: 1, text: "kept".into(), image: None, favorite: false, copied_at: 0 });
-        std::fs::write(dir.path().join("missing"), b"not a directory").unwrap();
-        assert!(blocked.remove(1).is_err());
-        assert_eq!(texts(&blocked.snapshot()), ["kept"]);
         reloaded.clear().unwrap();
         assert!(reloaded.snapshot().is_empty());
         // Cleared means the file is gone, not an empty list left on disk.
         assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_entry_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let history = ClipboardHistory::load(Some(path.clone()), true);
+        history.record("kept".into(), None);
+        let id = history.snapshot()[0].id;
+        // Removing a directory as a file fails on both Windows and Unix.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(history.remove(id).is_err());
+        assert_eq!(texts(&history.snapshot()), ["kept"]);
     }
 
     fn picture(seed: u8, width: u32, height: u32) -> image::RgbaImage {

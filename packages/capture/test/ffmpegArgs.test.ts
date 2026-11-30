@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildFfmpegArgs, even, pickH264Encoder, videoFilter, type CapturePlan } from "../src/ffmpegArgs.js";
+import { audioMixFilter, buildFfmpegArgs, checkGain, even, pickH264Encoder, supportsAmixNormalize, videoFilter, type CapturePlan } from "../src/ffmpegArgs.js";
+import { windowsPlans } from "../src/capture.js";
+import { parseScreensLine, primaryFirst } from "../src/sources.js";
 
 const base = { fps: 30, encoder: "libx264" as const, output: "/tmp/out.mp4" };
 
@@ -45,6 +47,75 @@ describe("buildFfmpegArgs", () => {
     expect(alsa.join(" ")).toContain("-f alsa -i hw:1");
   });
 
+  it("records Linux system audio alone with the same single-audio shape", () => {
+    const args = buildFfmpegArgs({
+      ...base,
+      video: { backend: "x11grab", xDisplay: ":0" },
+      systemAudio: { backend: "pulse", device: "alsa_output.pci.analog-stereo.monitor" },
+    });
+    expect(args.filter((a) => a === "-i")).toHaveLength(2);
+    expect(args.join(" ")).toContain("-thread_queue_size 1024 -f pulse -i alsa_output.pci.analog-stereo.monitor");
+    expect(args.join(" ")).toContain("-map 0:v:0 -map 1:a:0");
+    expect(args).not.toContain("-filter_complex");
+    expect(after(args, "-c:a")).toBe("aac");
+  });
+
+  it("mixes Linux microphone and system audio with filter_complex", () => {
+    const args = buildFfmpegArgs({
+      ...base,
+      video: { backend: "x11grab", xDisplay: ":0" },
+      audio: { backend: "pulse", device: "default" },
+      systemAudio: { backend: "pulse", device: "alsa_output.pci.analog-stereo.monitor" },
+    });
+    expect(args.filter((a) => a === "-i")).toHaveLength(3);
+    const i1 = args.indexOf("-i");
+    const i2 = args.indexOf("-i", i1 + 1);
+    const i3 = args.indexOf("-i", i2 + 1);
+    expect(args[i1 + 1]).toBe(":0");
+    expect(args.slice(i1 + 2, i2 + 2)).toEqual(["-thread_queue_size", "1024", "-f", "pulse", "-i", "default"]);
+    expect(args.slice(i2 + 2, i3 + 2)).toEqual(["-thread_queue_size", "1024", "-f", "pulse", "-i", "alsa_output.pci.analog-stereo.monitor"]);
+
+    expect(after(args, "-filter_complex")).toBe(
+      "[1:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[mic];" +
+        "[2:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[sys];" +
+        "[mic][sys]amix=inputs=2:duration=longest:normalize=0:dropout_transition=0[aout]",
+    );
+    expect(args.join(" ")).toContain("-map 0:v:0 -map [aout]");
+    expect(after(args, "-vf")).toBe(videoFilter("x11grab"));
+    expect(after(args, "-c:a")).toBe("aac");
+  });
+
+  it("applies micGain and systemGain only when not 1", () => {
+    const args = buildFfmpegArgs({
+      ...base,
+      video: { backend: "x11grab", xDisplay: ":0" },
+      audio: { backend: "pulse", device: "default" },
+      systemAudio: { backend: "pulse", device: "sys.monitor" },
+      micGain: 1.5,
+      systemGain: 0.4,
+    });
+    expect(after(args, "-filter_complex")).toBe(
+      "[1:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,volume=1.5[mic];" +
+        "[2:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,volume=0.4[sys];" +
+        "[mic][sys]amix=inputs=2:duration=longest:normalize=0:dropout_transition=0[aout]",
+    );
+  });
+
+  it("falls back to plain amix + volume=2 when normalize is unsupported", () => {
+    const args = buildFfmpegArgs({
+      ...base,
+      video: { backend: "x11grab", xDisplay: ":0" },
+      audio: { backend: "pulse", device: "default" },
+      systemAudio: { backend: "pulse", device: "sys.monitor" },
+      amixNormalize: false,
+    });
+    expect(after(args, "-filter_complex")).toBe(
+      "[1:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[mic];" +
+        "[2:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[sys];" +
+        "[mic][sys]amix=inputs=2:duration=longest:dropout_transition=0,volume=2[aout]",
+    );
+  });
+
   it("records a macOS screen with avfoundation and no audio", () => {
     const args = buildFfmpegArgs({ ...base, video: { backend: "avfoundation", device: "3" } });
     expect(args.join(" ")).toContain("-f avfoundation -capture_cursor 1 -capture_mouse_clicks 1 -framerate 30 -i 3:none");
@@ -61,6 +132,9 @@ describe("buildFfmpegArgs", () => {
   it("refuses avfoundation audio with another video backend", () => {
     expect(() =>
       buildFfmpegArgs({ ...base, video: { backend: "x11grab", xDisplay: ":0" }, audio: { backend: "avfoundation", device: "0" } }),
+    ).toThrow(/avfoundation/);
+    expect(() =>
+      buildFfmpegArgs({ ...base, video: { backend: "avfoundation", device: "3" }, systemAudio: { backend: "pulse", device: "sys.monitor" } }),
     ).toThrow(/avfoundation/);
   });
 
@@ -131,6 +205,96 @@ describe("buildFfmpegArgs", () => {
     const args = buildFfmpegArgs({ ...base, cursor: false, video: { backend: "gdigrab" } });
     expect(after(args, "-draw_mouse")).toBe("0");
   });
+
+  it.each([
+    ["small", "28"],
+    ["balanced", "23"],
+    ["high", "18"],
+  ] as const)("uses %s quality for libx264", (quality, crf) => {
+    const args = buildFfmpegArgs({
+      ...base,
+      quality,
+      video: { backend: "x11grab", xDisplay: ":0" },
+    });
+
+    expect(after(args, "-c:v")).toBe("libx264");
+    expect(after(args, "-crf")).toBe(crf);
+    expect(after(args, "-preset")).toBe("veryfast");
+    expect(after(args, "-g")).toBe("60");
+  });
+
+  it.each([
+    ["small", "4M"],
+    ["balanced", "8M"],
+    ["high", "16M"],
+  ] as const)("uses %s quality for VideoToolbox", (quality, bitrate) => {
+    const args = buildFfmpegArgs({
+      ...base,
+      encoder: "h264_videotoolbox",
+      quality,
+      video: { backend: "avfoundation", device: "1" },
+    });
+
+    expect(after(args, "-c:v")).toBe("h264_videotoolbox");
+    expect(after(args, "-b:v")).toBe(bitrate);
+    expect(after(args, "-realtime")).toBe("1");
+    expect(after(args, "-g")).toBe("60");
+  });
+
+  it.each([
+    ["small", "4M"],
+    ["balanced", "8M"],
+    ["high", "16M"],
+  ] as const)("uses %s quality for Media Foundation", (quality, bitrate) => {
+    const args = buildFfmpegArgs({
+      ...base,
+      encoder: "h264_mf",
+      quality,
+      video: { backend: "gdigrab" },
+    });
+
+    expect(after(args, "-c:v")).toBe("h264_mf");
+    expect(after(args, "-b:v")).toBe(bitrate);
+    expect(after(args, "-g")).toBe("60");
+  });
+
+  it("defaults to balanced quality for libx264", () => {
+    const plan: CapturePlan = {
+      ...base,
+      video: { backend: "x11grab", xDisplay: ":0" },
+    };
+
+    expect(buildFfmpegArgs(plan)).toEqual(
+      buildFfmpegArgs({ ...plan, quality: "balanced" }),
+    );
+    expect(after(buildFfmpegArgs(plan), "-crf")).toBe("23");
+  });
+
+  it("defaults to balanced quality for VideoToolbox", () => {
+    const plan: CapturePlan = {
+      ...base,
+      encoder: "h264_videotoolbox",
+      video: { backend: "avfoundation", device: "1" },
+    };
+
+    expect(buildFfmpegArgs(plan)).toEqual(
+      buildFfmpegArgs({ ...plan, quality: "balanced" }),
+    );
+    expect(after(buildFfmpegArgs(plan), "-b:v")).toBe("8M");
+  });
+
+  it("defaults to balanced quality for Media Foundation", () => {
+    const plan: CapturePlan = {
+      ...base,
+      encoder: "h264_mf",
+      video: { backend: "gdigrab" },
+    };
+
+    expect(buildFfmpegArgs(plan)).toEqual(
+      buildFfmpegArgs({ ...plan, quality: "balanced" }),
+    );
+    expect(after(buildFfmpegArgs(plan), "-b:v")).toBe("8M");
+  });
 });
 
 describe("pickH264Encoder", () => {
@@ -159,5 +323,69 @@ describe("even", () => {
     expect(even(1281)).toBe(1280);
     expect(even(1)).toBe(2);
     expect(even(720)).toBe(720);
+  });
+});
+
+describe("windowsPlans", () => {
+  // Windows does not promise the main display is enumerated first, and
+  // display:N counts the main one first, so the two orders differ: here the
+  // main display is DISPLAY1, which Windows enumerated second.
+  const screens = primaryFirst(
+    parseScreensLine(
+      'S [{"name":"DISPLAY2","x":-1920,"y":0,"width":1920,"height":1080,"primary":false},' +
+        '{"name":"DISPLAY1","x":0,"y":0,"width":2560,"height":1440,"primary":true}]',
+    ),
+  );
+
+  it("gives ddagrab the DXGI output number, not the display:N position", () => {
+    const [ddagrab] = windowsPlans(base, screens, 0);
+    expect(ddagrab.label).toBe("ddagrab");
+    // display:0 is the main display, DISPLAY1, which is DXGI output 1.
+    expect(buildFfmpegArgs(ddagrab.plan).join(" ")).toContain("ddagrab=output_idx=1:");
+
+    const [second] = windowsPlans(base, screens, 1);
+    expect(buildFfmpegArgs(second.plan).join(" ")).toContain("ddagrab=output_idx=0:");
+  });
+
+  it("gives the gdigrab fallback the same screen's rectangle", () => {
+    const [, gdigrab] = windowsPlans(base, screens, 0);
+    expect(gdigrab.label).toBe("gdigrab");
+    const args = buildFfmpegArgs(gdigrab.plan);
+    expect(after(args, "-offset_x")).toBe("0");
+    expect(after(args, "-video_size")).toBe("2560x1440");
+  });
+
+  it("falls back to the position when the screens were never enumerated", () => {
+    const [ddagrab, gdigrab] = windowsPlans(base, [], 2);
+    expect(buildFfmpegArgs(ddagrab.plan).join(" ")).toContain("ddagrab=output_idx=2:");
+    // No screen, so gdigrab records the whole virtual desktop.
+    expect(buildFfmpegArgs(gdigrab.plan)).not.toContain("-offset_x");
+  });
+});
+
+describe("audioMixFilter and supportsAmixNormalize", () => {
+  it("switches between normalize=0 and the volume=2 fallback", () => {
+    expect(audioMixFilter(true)).toContain("normalize=0:dropout_transition=0[aout]");
+    expect(audioMixFilter(false)).toContain("dropout_transition=0,volume=2[aout]");
+    expect(audioMixFilter(false)).not.toContain("normalize=0");
+  });
+
+  it("detects normalize support from ffmpeg -h filter=amix output", () => {
+    expect(supportsAmixNormalize("   weights           <string>\n   normalize         <boolean>    ..F.A....T. Scale inputs\n")).toBe(true);
+    expect(supportsAmixNormalize("   weights           <string>\n")).toBe(false);
+  });
+});
+
+describe("checkGain", () => {
+  it("accepts an unset gain and any multiplier above 0 up to 10", () => {
+    expect(() => checkGain("micGain", undefined)).not.toThrow();
+    expect(() => checkGain("micGain", 0.5)).not.toThrow();
+    expect(() => checkGain("micGain", 10)).not.toThrow();
+  });
+
+  it("rejects zero, negatives, NaN, Infinity and anything above 10, naming the option", () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 10.1]) {
+      expect(() => checkGain("systemGain", bad)).toThrow(/systemGain must be a number above 0 and at most 10/);
+    }
   });
 });

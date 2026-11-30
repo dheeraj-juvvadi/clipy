@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslations } from "use-intl";
 
 export type IconName =
@@ -44,7 +44,10 @@ export type IconName =
   | "link"
   | "code"
   | "lines"
-  | "mail";
+  | "mail"
+  | "expand"
+  | "keyboard"
+  | "waveform";
 
 export function Icon({ name, size = 20, className }: { name: IconName; size?: number; className?: string }) {
   const shared = {
@@ -144,6 +147,12 @@ export function Icon({ name, size = 20, className }: { name: IconName; size?: nu
       return <svg {...shared}><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m4 7 8 6 8-6" /></svg>;
     case "crown":
       return <svg {...shared}><path d="M11.6 3.3a.5.5 0 0 1 .8 0l2.9 4.4a1 1 0 0 0 1.5.2l3.6-3.1a.5.5 0 0 1 .8.5l-2.6 9.9a1 1 0 0 1-1 .8H6.4a1 1 0 0 1-1-.8L2.8 5.3a.5.5 0 0 1 .8-.5l3.6 3.1a1 1 0 0 0 1.5-.2z" /><path d="M5 21h14" /></svg>;
+    case "expand":
+      return <svg {...shared}><path d="M14 4h6v6" /><path d="M20 4l-6 6" /><path d="M10 20H4v-6" /><path d="M4 20l6-6" /></svg>;
+    case "keyboard":
+      return <svg {...shared}><rect x="2.5" y="6" width="19" height="12" rx="2" /><path d="M6.5 10h1" /><path d="M10.5 10h1" /><path d="M14.5 10h1" /><path d="M7.5 14h9" /></svg>;
+    case "waveform":
+      return <svg {...shared}><path d="M4 10v4" /><path d="M8 7v10" /><path d="M12 4v16" /><path d="M16 8v8" /><path d="M20 11v2" /></svg>;
     case "sparkle":
       return <svg {...shared}><path d="M11 3l1.9 5.1L18 10l-5.1 1.9L11 17l-1.9-5.1L4 10l5.1-1.9z" /><path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" /></svg>;
   }
@@ -231,28 +240,35 @@ export function Row({
   );
 }
 
+const SettingDescription = createContext<string | undefined>(undefined);
+
 export function Switch({
   checked,
   onChange,
   disabled,
+  busy,
   label,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   disabled?: boolean;
+  busy?: boolean;
   label: string;
 }) {
+  const description = useContext(SettingDescription);
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={description}
+      aria-disabled={busy || undefined}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
+      onClick={() => { if (!busy) onChange(!checked); }}
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
         checked ? "bg-flash-500" : "bg-stone-400"
-      } disabled:opacity-50`}
+      } disabled:opacity-50 aria-disabled:opacity-50`}
     >
       <span
         className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
@@ -273,14 +289,16 @@ export function SettingRow({
   disabled,
 }: {
   icon?: IconName;
-  title: string;
+  title: ReactNode;
   subtitle?: string;
   trailing?: ReactNode;
   children?: ReactNode;
   disabled?: boolean;
 }) {
+  const id = useId();
+  const description = subtitle ? `${id}-help` : undefined;
   return (
-    <div className={`border-b border-subtle px-5 py-4 ${disabled ? "opacity-50" : ""}`}>
+    <div role="group" aria-labelledby={id} className={`border-b border-subtle px-5 py-4 ${disabled ? "opacity-50" : ""}`}>
       <div className="flex items-center gap-3">
         {icon && (
           <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-row text-ink-text">
@@ -288,10 +306,14 @@ export function SettingRow({
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <div className="text-[17px] font-semibold leading-tight text-ink-text">{title}</div>
-          {subtitle && <div className="mt-0.5 text-[13px] leading-snug text-ink-secondary">{subtitle}</div>}
+          <div id={id} className="text-[17px] font-semibold leading-tight text-ink-text">{title}</div>
+          {subtitle && <div id={description} className="mt-0.5 text-[13px] leading-snug text-ink-secondary">{subtitle}</div>}
         </div>
-        {trailing && <div className="shrink-0">{trailing}</div>}
+        {trailing && (
+          <SettingDescription.Provider value={description}>
+            <div className="shrink-0">{trailing}</div>
+          </SettingDescription.Provider>
+        )}
       </div>
       {children && <div className="mt-3">{children}</div>}
     </div>
@@ -299,7 +321,7 @@ export function SettingRow({
 }
 
 export function SectionTitle({ children }: { children: ReactNode }) {
-  return <div className="px-5 pb-2 pt-5 text-[19px] font-bold text-ink-text">{children}</div>;
+  return <h2 className="px-5 pb-2 pt-5 text-[19px] font-bold text-ink-text">{children}</h2>;
 }
 
 /** Back arrow + title, shared by every sub-screen. */
@@ -324,11 +346,15 @@ export function ScreenHeader({ title, onBack, trailing }: { title: string; onBac
 /** Underlined tabs with a sliding indicator (the Effects / Settings tabs). */
 export function Tabs<T extends string>({
   tabs,
+  panelId,
+  label,
   value,
   onChange,
 }: {
   tabs: Array<{ value: T; label: string }>;
   value: T;
+  panelId: string;
+  label: string;
   onChange: (v: T) => void;
 }) {
   const index = Math.max(0, tabs.findIndex((t) => t.value === value));
@@ -350,10 +376,40 @@ export function Tabs<T extends string>({
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
   }, [compact, index, tabs]);
+  // Five tabs (Settings) can be wider than the popover, so the compact row
+  // scrolls sideways, keeps the selected tab in view, and fades the edge
+  // that has more tabs past it.
+  const row = useRef<HTMLDivElement | null>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
+  const readOverflow = () => {
+    const el = row.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  };
+  useLayoutEffect(() => {
+    if (!compact) return;
+    buttons.current[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    readOverflow();
+    void document.fonts?.ready.then(readOverflow);
+    window.addEventListener("resize", readOverflow);
+    return () => window.removeEventListener("resize", readOverflow);
+  }, [compact, index]);
+  const fade = `linear-gradient(to right, ${overflow.left ? "transparent, black 28px" : "black"}, ${overflow.right ? "black calc(100% - 28px), transparent" : "black"})`;
   const width = 100 / tabs.length;
   return (
-    <div className="relative mx-5 shrink-0 border-b border-subtle">
-      <div className={`flex ${compact ? "justify-between gap-2" : ""}`} role="tablist">
+    <div
+      ref={row}
+      onScroll={compact ? readOverflow : undefined}
+      style={compact && (overflow.left || overflow.right) ? { maskImage: fade, WebkitMaskImage: fade } : undefined}
+      className={`mx-5 shrink-0 border-b border-subtle ${compact ? "clipy-tab-scroll overflow-x-auto" : "relative"}`}
+    >
+      <div
+        className={compact ? "relative flex w-max min-w-full justify-between gap-4" : "flex"}
+        role="tablist"
+        aria-label={label}
+      >
         {tabs.map((tab, i) => (
           <button
             key={tab.value}
@@ -362,6 +418,22 @@ export function Tabs<T extends string>({
             }}
             type="button"
             role="tab"
+            id={`${panelId}-${tab.value}`}
+            aria-controls={panelId}
+            tabIndex={tab.value === value ? 0 : -1}
+            onKeyDown={(event) => {
+              let next: number;
+              switch (event.key) {
+                case "ArrowLeft": next = (i + tabs.length - 1) % tabs.length; break;
+                case "ArrowRight": next = (i + 1) % tabs.length; break;
+                case "Home": next = 0; break;
+                case "End": next = tabs.length - 1; break;
+                default: return;
+              }
+              event.preventDefault();
+              buttons.current[next]?.focus();
+              onChange(tabs[next].value);
+            }}
             aria-selected={tab.value === value}
             onClick={() => onChange(tab.value)}
             className={`${compact ? "flex-none text-[13px]" : "flex-1 text-[15px]"} whitespace-nowrap pb-3 pt-2 font-semibold transition-colors ${
@@ -371,16 +443,21 @@ export function Tabs<T extends string>({
             {tab.label}
           </button>
         ))}
+        {compact && (
+          <span
+            aria-hidden="true"
+            className="absolute bottom-0 left-0 h-[3px] rounded-full bg-flash-500 transition-transform duration-200 ease-out"
+            style={{ width: bar?.width ?? 0, transform: `translateX(${bar?.left ?? 0}px)` }}
+          />
+        )}
       </div>
-      <span
-        aria-hidden="true"
-        className="absolute bottom-[-1px] left-0 h-[3px] rounded-full bg-flash-500 transition-transform duration-200 ease-out"
-        style={
-          compact
-            ? { width: bar?.width ?? 0, transform: `translateX(${bar?.left ?? 0}px)` }
-            : { width: `${width}%`, transform: `translateX(${index * 100}%)` }
-        }
-      />
+      {!compact && (
+        <span
+          aria-hidden="true"
+          className="absolute bottom-[-1px] left-0 h-[3px] rounded-full bg-flash-500 transition-transform duration-200 ease-out"
+          style={{ width: `${width}%`, transform: `translateX(${index * 100}%)` }}
+        />
+      )}
     </div>
   );
 }
@@ -546,64 +623,35 @@ export function InlineSelect<T extends string>({
   onChange: (v: T) => void;
   ariaLabel: string;
 }) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const current = items.find((i) => i.value === value) ?? items[0];
-  useEffect(() => {
-    if (!open) return;
-    function onDoc(e: MouseEvent): void {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
-    }
-    function onKey(e: KeyboardEvent): void {
-      if (e.key === "Escape") setOpen(false);
-    }
-    document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  const selected = items.find((item) => item.value === value);
+  const label = selected?.label ?? items[0]?.label ?? "";
+  const description = useContext(SettingDescription);
   return (
-    <div ref={wrapRef} className="relative">
-      <button
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
+    <span className="relative inline-flex max-w-[150px] rounded-lg hover:bg-row">
+      <select
         aria-label={ariaLabel}
-        onClick={() => setOpen((o) => !o)}
-        className="flex max-w-[150px] items-center gap-1 rounded-lg px-2 py-1 text-[16px] font-semibold text-ink-text hover:bg-row"
+        aria-describedby={description}
+        value={value}
+        disabled={items.length === 0}
+        onChange={(event) => onChange(event.currentTarget.value as T)}
+        className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0"
       >
-        <span className="truncate">{current?.label ?? ""}</span>
-        <Icon name="chevronDown" size={18} className={`transition-transform ${open ? "rotate-180" : ""}`} />
-      </button>
-      {open && (
-        <div
-          role="listbox"
-          className="absolute right-0 top-full z-40 mt-1 min-w-[180px] max-w-[260px] overflow-hidden rounded-xl bg-surface py-1 shadow-pop animate-pop-in"
-        >
-          {items.map((item) => (
-            <button
-              key={item.value}
-              type="button"
-              role="option"
-              aria-selected={item.value === value}
-              disabled={item.disabled}
-              onClick={() => {
-                onChange(item.value);
-                setOpen(false);
-              }}
-              className={`block w-full truncate px-3 py-2 text-left text-[15px] ${
-                item.value === value ? "bg-sheet-link-soft text-sheet-link" : "text-ink-text hover:bg-row"
-              } disabled:opacity-50`}
-            >
-              {item.label}
-              {item.hint && <span className="block text-[11px] text-ink-secondary">{item.hint}</span>}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+        {/* A saved device or provider can be missing. Keep the first real
+            option selectable even while its label is used as the fallback. */}
+        {!selected && <option hidden disabled value={value}>{label}</option>}
+        {items.map((item) => (
+          <option key={item.value} value={item.value} disabled={item.disabled}>
+            {item.label}{item.hint && ` — ${item.hint}`}
+          </option>
+        ))}
+      </select>
+      {/* Keep the compact trigger sized to the current label, including on
+          WebKit versions that size a native select to its longest option. */}
+      <span aria-hidden="true" className="pointer-events-none flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-[16px] font-semibold text-ink-text peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-sheet-link">
+        <span className="truncate">{label}</span>
+        <Icon name="chevronDown" size={18} />
+      </span>
+    </span>
   );
 }
 
@@ -645,5 +693,5 @@ export function Notice({ tone, children }: { tone: "info" | "warn" | "error" | "
         : tone === "ok"
           ? "border-status-ok-line bg-status-ok-soft text-status-ok"
           : "border-subtle bg-row text-ink-secondary";
-  return <div className={`rounded-xl border px-3 py-2 text-[12px] leading-snug ${cls}`}>{children}</div>;
+  return <div role={tone === "error" ? "alert" : "status"} className={`rounded-xl border px-3 py-2 text-[12px] leading-snug ${cls}`}>{children}</div>;
 }

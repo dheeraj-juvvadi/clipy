@@ -372,6 +372,9 @@ body,
   --rc-ink-muted: 107 113 128;
   --rc-link: 47 95 208;
   --rc-link-soft: 233 239 252;
+  --rc-note: 255 245 184;
+  --rc-note-ink: 106 83 0;
+  --rc-note-hover: 242 227 176;
   /* Tailwind emerald 800/50/200, amber 900/50/200, red 800/50/200. */
   --rc-ok: 6 95 70;
   --rc-ok-soft: 236 253 245;
@@ -403,6 +406,9 @@ body,
   --rc-ink-muted: 166 173 191;
   --rc-link: 143 180 255;
   --rc-link-soft: 37 52 92;
+  --rc-note: 66 44 12;
+  --rc-note-ink: 252 211 77;
+  --rc-note-hover: 92 61 16;
   --rc-ok: 110 231 183;
   --rc-ok-soft: 18 58 46;
   --rc-ok-line: 6 95 70;
@@ -502,8 +508,23 @@ body,
   overflow-y: auto;
   overflow-x: hidden;
 }
+/* Inset the outline on full-width rows so the scrolling sheet cannot clip it. */
+.clipy-settings :is(button, input, [role="group"][tabindex="-1"]):focus-visible {
+  outline: 2px solid rgb(var(--rc-link));
+  outline-offset: 2px;
+}
+.clipy-settings button.w-full:focus-visible {
+  outline-offset: -3px;
+}
 .clipy-fade-in {
   animation: fade-up 220ms ease-out both;
+}
+/* The Settings tab row scrolls sideways when its labels outgrow the popover. */
+.clipy-tab-scroll {
+  scrollbar-width: none;
+}
+.clipy-tab-scroll::-webkit-scrollbar {
+  display: none;
 }
 @keyframes fade-up {
   from { opacity: 0; transform: translateY(6px); }
@@ -773,6 +794,125 @@ body,
   );
   mask: radial-gradient(circle, transparent 59%, black 60%);
   animation: countdown-sweep 1s linear both;
+}
+
+/* Dictation pill (Dictate key): a dark capsule in the countdown's colours
+   with Clipy orange bars. Like the countdown it sits in a small transparent
+   window, so no outer shadow and no backdrop-filter (both paint a dark
+   rectangle across the window bounds). */
+.dictation-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 16px 0 14px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background:
+    radial-gradient(circle at 22% 50%, rgba(255, 77, 41, 0.26), transparent 46%),
+    rgba(10, 13, 22, 0.86);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 1px rgba(255, 77, 41, 0.12);
+  animation: dictation-pill-in 160ms ease-out both;
+}
+
+.dictation-pill-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 9999px;
+  background: #ff4d29;
+  box-shadow: 0 0 8px rgba(255, 77, 41, 0.8);
+  animation: dictation-pill-dot 1.4s ease-in-out infinite;
+}
+
+.dictation-pill-bars {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+}
+
+.dictation-pill-bar {
+  width: 3px;
+  min-height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ff8a66, #ff4d29);
+}
+
+.dictation-pill-working {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  /* The bars' width (9 bars of 3px, 3px apart), so the pill keeps its
+     size when it switches state. */
+  width: 51px;
+  height: 24px;
+}
+
+.dictation-pill-working > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: #ff6a45;
+  animation: dictation-pill-working 1s ease-in-out infinite;
+}
+
+.dictation-pill-working > span:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.dictation-pill-working > span:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+.dictation-pill[data-state="working"] .dictation-pill-dot {
+  animation: none;
+  background: rgba(255, 255, 255, 0.55);
+  box-shadow: none;
+}
+
+@keyframes dictation-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dictation-pill-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes dictation-pill-working {
+  0%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-pill,
+  .dictation-pill-dot,
+  .dictation-pill-working > span {
+    animation: none;
+  }
 }
 
 .source-highlight-frame {

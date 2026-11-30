@@ -13,5 +13,10 @@
   <!-- Camera capture for webcam bubble (Phase 5) -->
   <key>com.apple.security.device.camera</key>
   <true/>
+
+  <!-- Apple events to Music, Spotify and TV for "Pause media while talking"
+       (off unless the user turns it on; src/media_pause). -->
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
 </dict>
 </plist>

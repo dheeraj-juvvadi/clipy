@@ -23,7 +23,7 @@ function walk(dir) {
   });
 }
 
-const files = walk(pluginsDir).filter((f) => /\.(md|tsx?|json|mjs|js)$/.test(f));
+const files = walk(pluginsDir).filter((f) => /\.(md|tsx?|json|mjs|js|toml)$/.test(f));
 const versions = new Map();
 const problems = [];
 for (const file of files) {

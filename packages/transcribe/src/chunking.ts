@@ -85,6 +85,11 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
   if (totalSec <= maxSec) {
     return [{ index: 0, extractStartSec: 0, extractDurSec: totalSec, keepStartSec: -Infinity, keepEndSec: Infinity, hardCut: false }];
   }
+  // A non-positive target would choose the current position as every next
+  // cut, so the planning loop below would never make progress.
+  if (!(targetSec > 0) || !Number.isFinite(targetSec)) {
+    throw new Error("chunk target must be a positive finite number");
+  }
   // An inner piece carries overlap on both sides, the first and last on one.
   const innerCore = maxSec - 2 * overlapSec;
   if (!(innerCore > 0)) throw new Error("chunk overlap leaves no room for audio");
@@ -105,11 +110,27 @@ export function planChunks(silences: SilenceSpan[], totalSec: number, opts: Chun
     const lo = pos + minSec;
     const hi = pos + coreLimit;
     const target = pos + Math.min(targetSec, coreLimit);
-    let best: number | null = null;
-    for (const m of mids) {
-      if (m < lo || m > hi) continue;
-      if (best === null || Math.abs(m - target) < Math.abs(best - target)) best = m;
+    // Silences are sorted: only the neighbours of the target can be closest.
+    // Clamp the search to the reachable window so a target before `lo` still
+    // finds the first silence in that window.
+    const wanted = Math.max(lo, Math.min(target, hi));
+    let left = 0;
+    let right = mids.length;
+    while (left < right) {
+      const middle = Math.floor((left + right) / 2);
+      if (mids[middle] < wanted) left = middle + 1;
+      else right = middle;
     }
+    let best: number | null = null;
+    const before = mids[left - 1];
+    if (before !== undefined && before >= lo && before <= hi) best = before;
+    const after = mids[left];
+    if (
+      after !== undefined &&
+      after >= lo &&
+      after <= hi &&
+      (best === null || Math.abs(after - target) < Math.abs(best - target))
+    ) best = after;
     const at = best ?? target;
     cuts.push({ at, hard: best === null });
     pos = at;
@@ -188,6 +209,9 @@ export function mergePieces(pieces: PieceResult[]): TranscriptSegment[] {
     for (const s of segments) {
       const rawStart = s.start + plan.extractStartSec;
       const rawEnd = Math.max(s.end, s.start) + plan.extractStartSec;
+      // Wholly outside the audio, zero-length ones included (clamping would
+      // pin those to an edge instead of dropping them).
+      if (rawEnd < audioStart || rawStart > audioEnd) continue;
       const start = clamp(rawStart);
       const end = clamp(rawEnd);
       if (end <= start && rawEnd > rawStart) continue;
@@ -225,7 +249,9 @@ const TOKEN_TAIL_SEC = 0.4;
 export function groupTokensIntoSegments(tokens: string[], timestamps: number[]): RelativeSegment[] {
   const segs: RelativeSegment[] = [];
   let cur: string[] = [];
-  let segStart = timestamps[0] ?? 0;
+  const finiteOr = (value: number | undefined, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  let segStart = finiteOr(timestamps[0], 0);
   let prev = segStart;
   const flush = () => {
     const text = cur.join("").replace(/\s+/g, " ").trim();
@@ -234,7 +260,8 @@ export function groupTokensIntoSegments(tokens: string[], timestamps: number[]):
   };
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    const t = typeof timestamps[i] === "number" && Number.isFinite(timestamps[i]) ? timestamps[i] : prev;
+    if (cur.length === 0 && !token.trim()) continue;
+    const t = finiteOr(timestamps[i], prev);
     if (cur.length > 0 && !/[\p{L}\p{N}]/u.test(token)) {
       cur.push(token);
       continue;
@@ -288,27 +315,72 @@ export interface TimedWord {
   end: number;
   text: string;
   speaker?: string;
+  /** Literal whitespace supplied before this token. An empty string means adjacent. */
+  separatorBefore?: string;
 }
 
 const SENTENCE_END = /[.!?…。！？]["'’”)\]}」』）]?$/;
+
+// Providers use both ISO 639-1 and 639-3, sometimes with a region or script subtag.
+const UNSPACED_LANGUAGE = /^(?:ja|jpn|zh|zho|chi|cmn|yue|th|tha|lo|lao|km|khm|my|mya|bur)(?:[-_]|$)/i;
+
+/** Recover only whitespace: every timed word must match the display text in order. */
+function wordsWithTranscriptSpacing(words: TimedWord[], text: string): TimedWord[] | undefined {
+  const aligned: TimedWord[] = [];
+  let offset = 0;
+  for (const word of words) {
+    const token = word.text.trim();
+    if (!token) continue;
+    const gap = offset;
+    while (offset < text.length && /\s/.test(text[offset])) offset++;
+    if (!text.startsWith(token, offset)) return undefined;
+    aligned.push({ ...word, text: token, separatorBefore: text.slice(gap, offset) });
+    offset += token.length;
+  }
+  return text.slice(offset).trim() ? undefined : aligned;
+}
+
+const LATIN_END = /[\p{Script=Latin}\d]\p{M}*[,.;:!?]*$/u;
+const LATIN_START = /^[\p{Script=Latin}\d]/u;
+const SINGLE_LETTER_OR_DIGIT = /^[\p{Script=Latin}\d]$/u;
+
+type WordJoiner = string | ((previous: TimedWord, next: TimedWord) => string);
+
+/** Bare tokens can be Latin words ("GitHub Actions") or individual characters ("80%"). */
+function unspacedSeparator(previous: TimedWord, next: TimedWord): string {
+  if (next.separatorBefore !== undefined) return next.separatorBefore;
+  if (SINGLE_LETTER_OR_DIGIT.test(previous.text) && SINGLE_LETTER_OR_DIGIT.test(next.text)) return "";
+  return LATIN_END.test(previous.text) && LATIN_START.test(next.text) ? " " : "";
+}
+
+/** In unspaced scripts, use a matching display transcript or the separators carried by the tokens. */
+export function groupWordsForLanguage(words: TimedWord[], language?: string | null, transcript?: string | null): RelativeSegment[] {
+  if (!UNSPACED_LANGUAGE.test(language?.trim() ?? "")) return groupWordsIntoSegments(words);
+  const aligned = transcript ? wordsWithTranscriptSpacing(words, transcript) : undefined;
+  return groupWordsIntoSegments(aligned ?? words, unspacedSeparator);
+}
 
 /**
  * Group words into readable segments: break at a speaker change, at a sentence
  * end once a segment has a few seconds in it, at a long pause, or once it runs
  * too long.
  */
-export function groupWordsIntoSegments(words: TimedWord[], joiner = " "): RelativeSegment[] {
+export function groupWordsIntoSegments(words: TimedWord[], joiner: WordJoiner = " "): RelativeSegment[] {
   const segs: RelativeSegment[] = [];
   let cur: TimedWord[] = [];
   let curSpeaker: string | undefined;
   const flush = () => {
     if (cur.length === 0) return;
-    const text = cur
-      .map((w) => w.text.trim())
-      .filter(Boolean)
-      .join(joiner)
-      .replace(/\s+([,.!?;:])/g, "$1")
-      .trim();
+    const joined = typeof joiner === "string"
+      ? cur
+          .map((w) => w.text.trim())
+          .filter(Boolean)
+          .join(joiner)
+          // Punctuation sent as its own word ("Yes" ",") joins the word before it.
+          // A word that only starts with a dot (".env", ".NET", ".5") keeps its space.
+          .replace(/\s+([,.!?;:]+)(?=\s|$)/g, "$1")
+      : cur.map((w, i) => (i ? joiner(cur[i - 1], w) : "") + w.text).join("");
+    const text = joined.trim();
     if (text) {
       segs.push({
         start: cur[0].start,
@@ -327,11 +399,11 @@ export function groupWordsIntoSegments(words: TimedWord[], joiner = " "): Relati
       last &&
       (w.start - last.end > SEGMENT_GAP_SEC ||
         w.end - cur[0].start > SEGMENT_MAX_SEC ||
-        (curSpeaker !== undefined && w.speaker !== undefined && w.speaker !== curSpeaker))
+        w.speaker !== curSpeaker)
     ) {
       flush();
     }
-    if (w.speaker !== undefined) curSpeaker ??= w.speaker;
+    curSpeaker = w.speaker;
     cur.push(w);
     if (SENTENCE_END.test(w.text.trim()) && w.end - cur[0].start >= 3) flush();
   }

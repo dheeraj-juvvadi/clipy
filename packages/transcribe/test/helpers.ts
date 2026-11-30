@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { readWavInfo, wavFromPcm } from "../src/audio.js";
+import { ffmpegPath, readWavInfo, wavFromPcm } from "../src/audio.js";
 import type { SilenceSpan } from "../src/chunking.js";
 import type { AudioInput } from "../src/providers/common.js";
 
@@ -92,5 +92,5 @@ export function hasCommand(cmd: string, args: string[] = ["--version"]): boolean
 }
 
 /** Use the same executable for fixture generation and the availability check. */
-export const ffmpeg = process.env.CLIPY_FFMPEG || "ffmpeg";
+export const ffmpeg = ffmpegPath();
 export const hasFfmpeg = hasCommand(ffmpeg, ["-version"]);

@@ -31,6 +31,8 @@ export function hasFilter(filtersText: string, name: string): boolean {
 export interface CheckOptions {
   run?: Runner;
   env?: NodeJS.ProcessEnv;
+  /** Linux: set to true to also check what `systemAudio` needs (a pulse input and `pactl`). Off by default, so mic-only users see no extra hints. */
+  systemAudio?: boolean;
 }
 
 export async function checkCapture(platform: Platform = currentPlatform(), opts: CheckOptions = {}): Promise<CaptureCheck> {
@@ -78,6 +80,10 @@ export async function checkCapture(platform: Platform = currentPlatform(), opts:
       hints.push("Wayland session: only X11 apps running under XWayland appear; native Wayland windows record as black.");
     }
     if (!hasDevice(devicesText, "pulse") && !hasDevice(devicesText, "alsa")) hints.push("this ffmpeg has neither pulse nor alsa input, so the microphone cannot be recorded");
+    if (opts.systemAudio) {
+      if (!hasDevice(devicesText, "pulse")) hints.push("this ffmpeg has no pulse input, so system audio cannot be recorded");
+      else if (!findExecutable("pactl", platform, env)) hints.push("install pactl (pulseaudio-utils) to record system audio (`systemAudio`)");
+    }
     if (!findExecutable("python3", platform, env)) hints.push("install python3 to record pointer positions and clicks next to the video");
   } else if (platform === "darwin") {
     if (!hasDevice(devicesText, "avfoundation")) {

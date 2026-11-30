@@ -26,6 +26,6 @@ export const englishT: DesktopT = (key, values) =>
   (english as unknown as DesktopT)(key, values);
 
 /** The current window's `desktop` translator, loosely typed for helpers. */
-export function useDesktopT(): DesktopT {
-  return useTranslations("desktop") as unknown as DesktopT;
+export function useDesktopT(scope?: keyof typeof englishDesktop): DesktopT {
+  return useTranslations(scope ? `desktop.${scope}` : "desktop") as unknown as DesktopT;
 }

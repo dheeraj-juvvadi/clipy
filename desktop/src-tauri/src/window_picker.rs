@@ -1,7 +1,7 @@
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tokio::sync::oneshot;
 
 use crate::types::{DisplayInfoDto, WindowInfoDto};
@@ -78,10 +78,16 @@ fn ordered_windows(windows: Vec<WindowInfoDto>, front_to_back: &[u32]) -> Vec<Wi
 #[tauri::command]
 pub async fn pick_window_interactively(app: AppHandle) -> Result<Option<u32>, String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Err("Window selection is unavailable on this platform".into());
+    {
+        let _ = app;
+        Err(crate::unsupported_on_this_platform("Window selection"))
+    }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
+        use std::time::Duration;
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+
         let main = app
             .get_webview_window("main")
             .ok_or("Main window missing")?;

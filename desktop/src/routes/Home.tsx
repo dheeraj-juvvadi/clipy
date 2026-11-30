@@ -117,19 +117,23 @@ import {
 } from "../lib/bridge";
 import { preferredWebcamDeviceId } from "../lib/webcamDevices";
 import { DEFAULT_WEBCAM_SHAPE, DEFAULT_WEBCAM_SIZE } from "../lib/webcamAppearance";
-import { deviceName, isWindows } from "../lib/platform";
+import { deviceName, isMacOS, isWindows } from "../lib/platform";
 import { applyRecorderGlass, clearRecorderGlass, recorderLook, setRecorderLookAttribute } from "../lib/recorderLook";
 import { ClipyWordmark } from "../components/ClipyWordmark";
 import ProGateCard from "./ProGateCard";
 import { UpgradeBanner, upgradeUrl } from "../components/UpgradePrompt";
 import { nativeCameraId, type CameraDevice } from "../lib/windowsCamera";
 import { WhatsNewCard } from "../components/WhatsNewCard";
-import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
+import { ModelDownloadNotice } from "../components/ModelDownloadNotice";
+import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, showSettingsWindow, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
 import { hotkeyKeycaps } from "../lib/hotkey";
 import { recoveryErrorMessage } from "../lib/recoveryError";
 import { EffectsSheet } from "../components/recorder/EffectsSheet";
 import LocalModePanel from "../components/LocalModePanel";
-import { SettingsSheet, type SettingsTab } from "../components/recorder/SettingsSheet";
+import { TranscribePanel } from "../components/TranscribePanel";
+import { SettingsSheet, type SettingsTab, type UpdateCheckView } from "../components/recorder/SettingsSheet";
+import { showRecorderFromWhatsNew } from "../lib/whatsNew";
+import { useSettingsWindowHost, type SettingsHostProps } from "../components/recorder/settingsRemote";
 import { AccountMenu } from "../components/recorder/AccountMenu";
 import { isWindowOnlyCapture, windowOnlyCameraNote, windowSourceHint, windowSourceNote } from "../lib/windowCapture";
 import { useDesktopT, type DesktopT } from "../lib/messages";
@@ -472,6 +476,10 @@ function isActivationKey(event: ReactKeyboardEvent<HTMLButtonElement>): boolean 
  *  camera-controls window rather than a second copy of that UI. */
 type PanelKey = "effects" | "public" | "library";
 
+/** The header's tabs: record a video, take a screenshot, or (Mac) the
+ *  history of everything said with Talk to your agent. */
+type CaptureMode = "video" | "screenshot" | "transcribe";
+
 /** Client-side twin of the Rust `normalize_share_domains` cleanup, so the
  *  chip the user sees is the value that actually gets persisted and sent. */
 const MAX_SHARE_DOMAINS = 10;
@@ -655,6 +663,7 @@ function sourceSummary(
 export default function Home({ user, onCloud, initialLocal = false }: Props) {
   const t = useDesktopT();
   const tHome = useTranslations("desktop.home");
+  const openHomeLabel = LOCAL_EDITION ? t("home.openLocalProject") : t("home.openSite");
   const [busy, setBusy] = useState(false);
   const [state, setState] = useState<RecordingStateDto>(IDLE_STATE);
   const [upload, setUpload] = useState<UploadProgressDto | null>(null);
@@ -769,6 +778,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   // Rust-side until the update installs.
   const [forcedUpdate, setForcedUpdate] = useState<UpdateRequiredDto | null>(null);
   const [installing, setInstalling] = useState(false);
+  // The last "Check for updates" from Settings, for the Settings window: it
+  // cannot see the popover's update dialog or toast.
+  const [settingsUpdateCheck, setSettingsUpdateCheck] = useState<UpdateCheckView | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<PanelKey | null>(null);
   // The Local library sheet only exists in Local AI mode; leaving the mode
@@ -805,7 +817,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("enhance");
   // The second mode: screenshots. Full screen or a drag-selected area,
   // captured natively on macOS and Windows; copied, saved, and shared when signed in.
-  const [captureMode, setCaptureMode] = useState<"video" | "screenshot">("video");
+  const [captureMode, setCaptureMode] = useState<CaptureMode>("video");
   const [shotMode, setShotMode] = useState<ScreenshotModeDto>("display");
   const [shotBusy, setShotBusy] = useState(false);
   const [lastShot, setLastShot] = useState<ScreenshotDto | null>(null);
@@ -1200,12 +1212,17 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         autoLighting: appSettings.autoLighting,
       }
     : DEFAULT_CAMERA_LOOK;
+  // Settings is the only caller of these two: they throw, so Settings shows
+  // the error (the popover's camera error line sits under the sheet, and the
+  // Settings window cannot see it at all).
   const changeCameraLook = async (look: CameraLookDto) => {
     setAppSettings((prev) => (prev ? { ...prev, ...look } : prev));
     try {
       await updateCameraLook(look);
     } catch (err) {
-      setWebcamError(t("home.camera.settingsUnavailable", { error: String(err) }));
+      const message = t("home.camera.settingsUnavailable", { error: String(err) });
+      setWebcamError(message);
+      throw new Error(message);
     }
   };
 
@@ -1218,7 +1235,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       await updateWebcamAppearance(appearance.shape, appearance.size, mirrored);
       setWebcamMirrored(mirrored);
     } catch (err) {
-      setWebcamError(t("home.camera.settingsUnavailable", { error: String(err) }));
+      const message = t("home.camera.settingsUnavailable", { error: String(err) });
+      setWebcamError(message);
+      throw new Error(message);
     } finally {
       mirrorBusyRef.current = false;
     }
@@ -1804,8 +1823,8 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     });
     // The panel may open mid-processing; pick up a job already under way.
     listLocalRecordings()
-      .then((rows) => {
-        const active = rows.find((row) => LOCAL_ACTIVE_STAGES.has(row.stage));
+      .then(({ recordings }) => {
+        const active = recordings.find((row) => LOCAL_ACTIVE_STAGES.has(row.stage));
         if (active) setLocalJob((current) => current ?? active);
       })
       .catch(() => {});
@@ -1920,6 +1939,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   const handleCheckForUpdates = async () => {
     if (LOCAL_EDITION) return;
     setBusy(true);
+    setSettingsUpdateCheck({ phase: "checking" });
     try {
       const result = await checkForUpdates();
       if (result.available) {
@@ -1930,31 +1950,54 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         setToast(t("home.toast.upToDate", { version: result.currentVersion }));
         window.setTimeout(() => setToast(null), 4000);
       }
+      setSettingsUpdateCheck({
+        phase: result.available ? "available" : "upToDate",
+        currentVersion: result.currentVersion,
+        latestVersion: result.latestVersion ?? null,
+      });
     } catch (err) {
-      setError(t("home.errors.updateCheck", { error: String(err) }));
+      const message = t("home.errors.updateCheck", { error: String(err) });
+      setError(message);
+      setSettingsUpdateCheck({ phase: "error", message });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleOpenPreviousRecordings = async () => {
+  /** Opens the library in the browser; throws a message the caller shows. */
+  const openPreviousRecordings = async () => {
     if (LOCAL_EDITION) return;
-    setError(null);
     try {
       await open(PREVIOUS_RECORDINGS_URL);
     } catch (err) {
-      setError(t("home.errors.openRecordings", { error: String(err) }));
+      throw new Error(t("home.errors.openRecordings", { error: String(err) }));
+    }
+  };
+  const handleOpenPreviousRecordings = async () => {
+    setError(null);
+    try {
+      await openPreviousRecordings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleUpgrade = async (surface: string) => {
+  /** Opens the upgrade page; throws a message the caller shows. */
+  const openUpgrade = async (surface: string) => {
     if (LOCAL_EDITION) return;
-    setError(null);
     upgradeOpenedRef.current = true;
     try {
       await open(upgradeUrl(surface));
     } catch (err) {
-      setError(t("home.errors.openUpgrade", { error: String(err) }));
+      throw new Error(t("home.errors.openUpgrade", { error: String(err) }));
+    }
+  };
+  const handleUpgrade = async (surface: string) => {
+    setError(null);
+    try {
+      await openUpgrade(surface);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1995,8 +2038,10 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       // the renderer is torn down before this await returns.
       await installUpdateAndRelaunch();
     } catch (err) {
-      setError(t("home.errors.installUpdate", { error: String(err) }));
+      const message = t("home.errors.installUpdate", { error: String(err) });
+      setError(message);
       setInstalling(false);
+      setSettingsUpdateCheck((current) => (current ? { ...current, phase: "error", message } : current));
       await refreshReadyUpdate();
     }
   };
@@ -2744,6 +2789,134 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   );
 
 
+  // What Settings shows, for the popover's sheet and the full Settings
+  // window alike: `useSettingsWindowHost` sends it to the window and runs
+  // the window's changes through these same handlers.
+  const settingsSheetProps: SettingsHostProps | null = appSettings
+    ? {
+        user: user,
+        version: null,
+        showRecordingControls: appSettings.showRecordingControls,
+        onShowRecordingControls: async (enabled) => {
+          await updateShowRecordingControls(enabled);
+          setAppSettings((prev) => (prev ? { ...prev, showRecordingControls: enabled } : prev));
+        },
+        cameraLook: cameraLook,
+        onCameraLook: (look) => changeCameraLook(look),
+        webcamLayout: webcamLayout,
+        webcamShape: webcamShape,
+        webcamSize: webcamSize,
+        onWebcamLayout: setWebcamLayoutState,
+        onWebcamShape: setWebcamShape,
+        onWebcamSize: setWebcamSize,
+        persistWebcamPosition: appSettings.persistWebcamPosition,
+        onPersistWebcamPosition: async (enabled) => {
+          await updatePersistWebcamPosition(enabled);
+          setAppSettings((prev) => (prev ? { ...prev, persistWebcamPosition: enabled } : prev));
+        },
+        resolution: effectiveResolutionValue(videoOptions.maxHeight, isPro || recordingMode === "local"),
+        resolutionOptions: RESOLUTION_OPTIONS.filter((option) => recordingMode === "local" || isPro || !option.pro || true),
+        isPro: isPro || recordingMode === "local",
+        onResolution: (maxHeight) => setVideoOptions((prev) => ({ ...prev, maxHeight })),
+        onUpgrade: () => openUpgrade("resolution"),
+        onUpgradePlan: () => openUpgrade("settings"),
+        accountIsPro: isPro,
+        countdownSeconds: countdownSeconds,
+        onCountdown: setCountdownSeconds,
+        webcamMirrored: webcamMirrored,
+        onMirror: (v) => changeCameraMirror(v),
+        audioOptions: audioOptions,
+        onAudioOptions: setAudioOptions,
+        audioDevices: audioDevices,
+        webcamDevices: webcamDevices,
+        webcamDeviceId: webcamDeviceId,
+        onWebcamDevice: (id) => setWebcamDeviceId(id || (cameraOnly ? preferredWebcamDeviceId(webcamDevices, null) : null)),
+        onRefreshDevices: () => refreshDevices(),
+        devicesRefreshing: devicesRefreshing,
+        videoOptions: videoOptions,
+        onWindowCapture: (windowCapture) => setVideoOptions((prev) => ({ ...prev, windowCapture })),
+        cameraOnly: cameraOnly,
+        hotkey: appSettings.hotkey,
+        onHotkeyChange: async (hotkey) => {
+          await updateHotkey(hotkey);
+          setAppSettings((prev) => (prev ? { ...prev, hotkey } : prev));
+        },
+        showInDock: appSettings.showInDock,
+        onShowInDock: async (enabled) => {
+          await updateShowInDock(enabled);
+          setAppSettings((prev) => (prev ? { ...prev, showInDock: enabled } : prev));
+        },
+        openLocalArec: appSettings.openLocalArec,
+        onOpenLocalArec: async (enabled) => {
+          await updateOpenLocalArec(enabled);
+          setAppSettings((prev) => (prev ? { ...prev, openLocalArec: enabled } : prev));
+        },
+        screenshotEditor: appSettings.screenshotEditor,
+        onScreenshotEditor: async (enabled) => {
+          await updateScreenshotEditor(enabled);
+          setAppSettings((prev) => (prev ? { ...prev, screenshotEditor: enabled } : prev));
+        },
+        onOpenRecordings: () => openPreviousRecordings(),
+        onSetupGuide: () => showOnboardingWindow(),
+        onCheckForUpdates: () => void handleCheckForUpdates(),
+        updateCheck: settingsUpdateCheck,
+        updateInstalling: installing,
+        // Not awaited: on success the app relaunches, and the Settings
+        // window's call would time out first. A failure shows in
+        // `updateCheck`.
+        onInstallUpdate: () => {
+          void handleInstallUpdate();
+        },
+        onSignOut: () => handleSignOut(),
+        // From the Settings window the popover is hidden; bring it up so the
+        // sign-in screen it switches to is on screen.
+        onSignIn: () => {
+          onCloud?.();
+          void showRecorderFromWhatsNew().catch(() => {});
+        },
+        busy: busy,
+      }
+    : null;
+  // A recording setting changed in the Settings window is saved straight
+  // away. The popover's sheet saves these when the picker closes or a
+  // recording starts, and neither happens when the window is used with the
+  // popover hidden (opened from the tray), so quitting would lose them.
+  // Saved from an effect, after the render that holds the new value.
+  const [windowSettingsSaves, setWindowSettingsSaves] = useState(0);
+  const persistRecordingSettingsRef = useRef(persistCurrentRecordingSettings);
+  persistRecordingSettingsRef.current = persistCurrentRecordingSettings;
+  useEffect(() => {
+    // Never before the saved settings are loaded: that would write defaults.
+    if (windowSettingsSaves === 0 || !recordingSettingsLoaded) return;
+    void persistRecordingSettingsRef.current().catch(() => {});
+  }, [windowSettingsSaves, recordingSettingsLoaded]);
+  useSettingsWindowHost(settingsSheetProps, {
+    // As opening the sheet does: the AREC viewer can change these meanwhile.
+    onHello: () => {
+      getAppSettings().then(setAppSettings).catch(() => {});
+    },
+    onRecordingSettingChanged: () => setWindowSettingsSaves((n) => n + 1),
+    onClose: () => setWindowSettingsSaves((n) => n + 1),
+  });
+  const openSettingsWindow = (tab: SettingsTab) => {
+    setSettingsOpen(false);
+    void showSettingsWindow(tab).catch((err) => setError(String(err)));
+  };
+  // ⌘, (Ctrl+, on Windows), the usual Settings shortcut, opens the full
+  // Settings window from the popover. Rust refuses it during a recording.
+  const settingsShortcutRef = useRef(() => openSettingsWindow(settingsTab));
+  settingsShortcutRef.current = () => openSettingsWindow(settingsTab);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "," || event.altKey || event.shiftKey) return;
+      if (isWindows ? !event.ctrlKey || event.metaKey : !event.metaKey || event.ctrlKey) return;
+      event.preventDefault();
+      settingsShortcutRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
     <main
       ref={shellRef}
@@ -2764,8 +2937,8 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         <button
           type="button"
           onClick={() => void open(CLIPY_HOME_URL).catch((err) => setError(String(err)))}
-          title={LOCAL_EDITION ? "Open the Clipy Local project" : t("home.openSite")}
-          aria-label={LOCAL_EDITION ? "Open the Clipy Local project" : t("home.openSite")}
+          title={openHomeLabel}
+          aria-label={openHomeLabel}
           className="flex h-9 items-center justify-center rounded-xl px-1 text-ink-text transition-transform hover:scale-105"
         >
           <ClipyWordmark size={18} />
@@ -2776,7 +2949,10 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               [
                 { value: "video", icon: "video", label: t("home.recordVideo") },
                 { value: "screenshot", icon: "photo", label: t("home.takeScreenshot") },
-              ] as const
+                // Talk to your agent and its history: macOS, and the
+                // official Windows app (Clipy Local on Windows has no keys).
+                ...(isWindows && LOCAL_EDITION ? [] : [{ value: "transcribe", icon: "mic", label: t("home.transcribe") }]),
+              ] as Array<{ value: CaptureMode; icon: "video" | "photo" | "mic"; label: string }>
             ).map((m) => (
               <button
                 key={m.value}
@@ -2968,6 +3144,13 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
           <WhatsNewCard onError={setError} onLayoutChange={scheduleFit} />
         )}
 
+        {/* The default transcription model downloading by itself:
+            progress and Cancel, then one "now uses" note. Mac and
+            Windows, official app, idle only. */}
+        {!LOCAL_EDITION && (isMacOS || isWindows) && phase === "idle" && captureSetupComplete && !gated && !startingRecording && activePanel === null && (
+          <ModelDownloadNotice onError={setError} onLayoutChange={scheduleFit} />
+        )}
+
         {phase === "idle" && captureSetupComplete && !gated && captureMode === "video" && (
           <div className="flex items-center gap-1 px-4 pb-2.5 pt-0.5">
             {/* Full width with an icon and a hint on each side, so the
@@ -3098,6 +3281,10 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               )
             )}
           </div>
+        )}
+
+        {phase === "idle" && captureSetupComplete && captureMode === "transcribe" && (
+          <TranscribePanel onLayoutChange={scheduleFit} />
         )}
 
         {phase === "idle" && !gated && captureMode === "video" && (
@@ -3392,7 +3579,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         <UpgradeBanner onUpgrade={() => void handleUpgrade("banner")} />
       )}
 
-      {phase === "idle" && captureSetupComplete && !gated && (
+      {phase === "idle" && captureSetupComplete && !gated && captureMode !== "transcribe" && (
         <nav className="relative z-10 flex flex-shrink-0 items-start justify-around px-1 pb-2 pt-0" aria-label={t("home.strip.label")}>
           <StripButton icon="effects" label={t("home.strip.effects")} active={activePanel === "effects"} marked={false} onClick={() => setActivePanel((p) => (p === "effects" ? null : "effects"))} />
           <StripButton icon="notes" label={t("home.strip.notes")} active={false} marked={Boolean(notes.trim())} onClick={() => void showNotesWindow().catch((err) => setError(String(err)))} />
@@ -3590,78 +3777,12 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         </div>
       )}
 
-      {settingsOpen && appSettings && (
+      {settingsOpen && settingsSheetProps && (
         <SettingsSheet
+          {...settingsSheetProps}
           onBack={() => setSettingsOpen(false)}
           initialTab={settingsTab}
-          user={user}
-          version={null}
-          showRecordingControls={appSettings.showRecordingControls}
-          onShowRecordingControls={async (enabled) => {
-            await updateShowRecordingControls(enabled);
-            setAppSettings((prev) => (prev ? { ...prev, showRecordingControls: enabled } : prev));
-          }}
-          cameraLook={cameraLook}
-          onCameraLook={(look) => void changeCameraLook(look)}
-          webcamLayout={webcamLayout}
-          webcamShape={webcamShape}
-          webcamSize={webcamSize}
-          onWebcamLayout={setWebcamLayoutState}
-          onWebcamShape={setWebcamShape}
-          onWebcamSize={setWebcamSize}
-          persistWebcamPosition={appSettings.persistWebcamPosition}
-          onPersistWebcamPosition={async (enabled) => {
-            await updatePersistWebcamPosition(enabled);
-            setAppSettings((prev) => (prev ? { ...prev, persistWebcamPosition: enabled } : prev));
-          }}
-          resolution={effectiveResolutionValue(videoOptions.maxHeight, isPro || recordingMode === "local")}
-          resolutionOptions={RESOLUTION_OPTIONS.filter((option) => recordingMode === "local" || isPro || !option.pro || true)}
-          isPro={isPro || recordingMode === "local"}
-          onResolution={(maxHeight) => setVideoOptions((prev) => ({ ...prev, maxHeight }))}
-          onUpgrade={() => void handleUpgrade("resolution")}
-          onUpgradePlan={() => void handleUpgrade("settings")}
-          accountIsPro={isPro}
-          countdownSeconds={countdownSeconds}
-          onCountdown={setCountdownSeconds}
-          webcamMirrored={webcamMirrored}
-          onMirror={(v) => void changeCameraMirror(v)}
-          audioOptions={audioOptions}
-          onAudioOptions={setAudioOptions}
-          audioDevices={audioDevices}
-          webcamDevices={webcamDevices}
-          webcamDeviceId={webcamDeviceId}
-          onWebcamDevice={(id) => setWebcamDeviceId(id || (cameraOnly ? preferredWebcamDeviceId(webcamDevices, null) : null))}
-          onRefreshDevices={() => void refreshDevices()}
-          devicesRefreshing={devicesRefreshing}
-          videoOptions={videoOptions}
-          onWindowCapture={(windowCapture) => setVideoOptions((prev) => ({ ...prev, windowCapture }))}
-          cameraOnly={cameraOnly}
-          hotkey={appSettings.hotkey}
-          onHotkeyChange={async (hotkey) => {
-            await updateHotkey(hotkey);
-            setAppSettings((prev) => (prev ? { ...prev, hotkey } : prev));
-          }}
-          showInDock={appSettings.showInDock}
-          onShowInDock={async (enabled) => {
-            await updateShowInDock(enabled);
-            setAppSettings((prev) => (prev ? { ...prev, showInDock: enabled } : prev));
-          }}
-          openLocalArec={appSettings.openLocalArec}
-          onOpenLocalArec={async (enabled) => {
-            await updateOpenLocalArec(enabled);
-            setAppSettings((prev) => (prev ? { ...prev, openLocalArec: enabled } : prev));
-          }}
-          screenshotEditor={appSettings.screenshotEditor}
-          onScreenshotEditor={async (enabled) => {
-            await updateScreenshotEditor(enabled);
-            setAppSettings((prev) => (prev ? { ...prev, screenshotEditor: enabled } : prev));
-          }}
-          onOpenRecordings={() => void handleOpenPreviousRecordings()}
-          onSetupGuide={() => void showOnboardingWindow().catch((err) => setError(String(err)))}
-          onCheckForUpdates={() => void handleCheckForUpdates()}
-          onSignOut={() => void handleSignOut().catch(() => {})}
-          onSignIn={() => { onCloud?.(); }}
-          busy={busy}
+          onOpenWindow={openSettingsWindow}
         />
       )}
     </main>

@@ -48,6 +48,28 @@ describe("child process tracking", () => {
     expect(kill).not.toHaveBeenCalled();
   });
 
+  it("keeps tracking a running child after an error event", async () => {
+    // Node emits "error" on a live child when kill() or an IPC send fails.
+    const child = trackChild(idleChild());
+    child.on("error", () => {});
+    child.emit("error", new Error("kill EPERM"));
+    expect(runningChildren()).toBe(1);
+
+    const kill = vi.spyOn(child, "kill");
+    stopAllChildren();
+    expect(kill).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  it("forgets a child that failed to start", async () => {
+    const child = trackChild(spawn("clipy-no-such-binary", [], { stdio: "ignore" }));
+    child.on("error", () => {});
+    await once(child, "error");
+    const kill = vi.spyOn(child, "kill");
+    stopAllChildren();
+    expect(kill).not.toHaveBeenCalled();
+    expect(runningChildren()).toBe(0);
+  });
+
   it("counts a tracked child as running until it exits", async () => {
     const child = trackChild(idleChild());
     expect(runningChildren()).toBe(1);

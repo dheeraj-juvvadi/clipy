@@ -8,21 +8,35 @@
  * playable file up to its last fragment.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, rmSync, statSync, type Stats } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { isWaylandSession, hasDevice, SCREEN_RECORDING_HINT } from "./check.js";
 import { trackChild } from "./children.js";
 import { xEnv } from "./xauth.js";
-import { buildFfmpegArgs, pickH264Encoder, type AudioInput, type CapturePlan, type H264Encoder, type Rect, type VideoInput } from "./ffmpegArgs.js";
+import {
+  buildFfmpegArgs,
+  checkGain,
+  pickH264Encoder,
+  supportsAmixNormalize,
+  type AudioInput,
+  type CapturePlan,
+  type H264Encoder,
+  type Rect,
+  type VideoInput,
+} from "./ffmpegArgs.js";
 import { currentPlatform, ffmpegPath, ffprobePath, realRunner, sleep, type Runner } from "./proc.js";
-import { samplesToEvents, startPointerSampler, type PointerSampler } from "./sidecar.js";
+import { pointerGapWarning, samplesToEventsInSegments, startPointerSampler, type PointerSampler, type RecordedSegment } from "./sidecar.js";
 import {
   avfoundationScreens,
+  deviceIndexFor,
+  defaultSinkMonitor,
   linuxScreens,
   listAvfoundation,
   listDshowAudio,
+  parsePactlMonitors,
   parseSourceId,
   parseWindowGeometry,
+  pickAvfoundationMicrophone,
   primaryFirst,
   windowsScreens,
   type ScreenInfo,
@@ -68,8 +82,8 @@ class StartError extends Error {
 }
 
 /** Spawn ffmpeg and wait until it is recording (or has failed). */
-async function launch(ffmpeg: string, args: string[], env: NodeJS.ProcessEnv): Promise<Launched> {
-  const child = trackChild(spawn(ffmpeg, args, { env, stdio: ["pipe", "ignore", "pipe"], windowsHide: true }));
+async function launch(ffmpeg: string, plan: CapturePlan, env: NodeJS.ProcessEnv): Promise<Launched> {
+  const child = trackChild(spawn(ffmpeg, buildFfmpegArgs(plan), { env, stdio: ["pipe", "ignore", "pipe"], windowsHide: true }));
   let stderr = "";
   let bannerAt: number | null = null;
   let onBanner: () => void = () => {};
@@ -104,8 +118,11 @@ async function launch(ffmpeg: string, args: string[], env: NodeJS.ProcessEnv): P
     child.kill("SIGKILL");
     throw new StartError(`ffmpeg did not start recording within ${START_TIMEOUT_MS / 1000} s`, stderr);
   }
-  const settled = await Promise.race([exited.then(() => "exit" as const), sleep(SETTLE_MS).then(() => "ok" as const)]);
-  if (settled === "exit") throw new StartError("ffmpeg stopped right after it started", stderr);
+  const earlyExit = await Promise.race([exited, sleep(SETTLE_MS).then(() => undefined)]);
+  // A duration-limited recording can finish successfully during the startup check.
+  if (earlyExit && (earlyExit.code !== 0 || plan.maxSeconds === undefined)) {
+    throw new StartError("ffmpeg stopped right after it started", stderr);
+  }
   return { child, startedAt: bannerAt ?? Date.now(), exited, stderr: () => stderr };
 }
 
@@ -157,18 +174,84 @@ export async function probe(path: string, run: Runner = realRunner, env: NodeJS.
   return r.status === 0 ? parseProbeJson(r.stdout) : null;
 }
 
-const encoderCache = new Map<string, { encoder: H264Encoder | null; devices: string }>();
+const encoderCache = new Map<string, { encoder: H264Encoder | null; devices: string; amixNormalize: boolean }>();
 
-async function ffmpegFeatures(ffmpeg: string, platform: Platform, env: NodeJS.ProcessEnv): Promise<{ encoder: H264Encoder | null; devices: string }> {
+async function ffmpegFeatures(
+  ffmpeg: string,
+  platform: Platform,
+  env: NodeJS.ProcessEnv,
+): Promise<{ encoder: H264Encoder | null; devices: string; amixNormalize: boolean }> {
   const cached = encoderCache.get(ffmpeg);
   if (cached) return cached;
-  const [encoders, devices] = await Promise.all([
+  const [encoders, devices, amixHelp] = await Promise.all([
     realRunner(ffmpeg, ["-hide_banner", "-encoders"], env),
     realRunner(ffmpeg, ["-hide_banner", "-devices"], env),
+    realRunner(ffmpeg, ["-hide_banner", "-h", "filter=amix"], env),
   ]);
-  const features = { encoder: pickH264Encoder(encoders.stdout + encoders.stderr, platform), devices: devices.stdout + devices.stderr };
+  const features = {
+    encoder: pickH264Encoder(encoders.stdout + encoders.stderr, platform),
+    devices: devices.stdout + devices.stderr,
+    amixNormalize: amixHelp.status === 0 && supportsAmixNormalize(amixHelp.stdout + amixHelp.stderr),
+  };
   encoderCache.set(ffmpeg, features);
   return features;
+}
+
+/**
+ * Resolve Linux audio inputs (microphone and/or PulseAudio system monitor).
+ * Missing `pactl`, missing sinks, or missing `pulse` input degrade to warnings
+ * so the recording still proceeds.
+ */
+export async function resolveLinuxAudio(
+  options: Pick<CaptureOptions, "microphone" | "systemAudio">,
+  devices: string,
+  run: Runner = realRunner,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ audio?: AudioInput; systemAudio?: AudioInput; warnings: string[] }> {
+  const warnings: string[] = [];
+  let audio: AudioInput | undefined;
+  if (options.microphone) {
+    const device = typeof options.microphone === "string" ? options.microphone : "default";
+    if (hasDevice(devices, "pulse")) audio = { backend: "pulse", device };
+    else if (hasDevice(devices, "alsa")) audio = { backend: "alsa", device };
+    else warnings.push("this ffmpeg has neither pulse nor alsa input; recording without the microphone");
+  }
+
+  let systemAudio: AudioInput | undefined;
+  if (options.systemAudio) {
+    // System audio requires PulseAudio/PipeWire monitor sources; ALSA cannot tap speaker output directly.
+    if (!hasDevice(devices, "pulse")) {
+      warnings.push("this ffmpeg has no pulse input; recording without system audio");
+    } else if (typeof options.systemAudio === "string") {
+      const want = options.systemAudio.trim();
+      if (!want) {
+        warnings.push("system audio monitor name was empty; recording without system audio");
+      } else {
+        const monitor = want.endsWith(".monitor") ? want : `${want}.monitor`;
+        const r = await run("pactl", ["list", "short", "sources"], env);
+        if (r.status !== 0) {
+          warnings.push(
+            r.status === null
+              ? "pactl was not found; recording without system audio"
+              : "pactl failed to list audio sources; recording without system audio",
+          );
+        } else if (parsePactlMonitors(r.stdout).includes(monitor)) {
+          systemAudio = { backend: "pulse", device: monitor };
+        } else {
+          warnings.push(`system audio monitor "${monitor}" was not found; recording without system audio`);
+        }
+      }
+    } else {
+      const monitor = await defaultSinkMonitor(run, env);
+      if (monitor) {
+        systemAudio = { backend: "pulse", device: monitor };
+      } else {
+        warnings.push("could not find the default PulseAudio sink monitor (pactl missing or no default sink); recording without system audio");
+      }
+    }
+  }
+
+  return { audio, systemAudio, warnings };
 }
 
 interface Resolved {
@@ -214,14 +297,9 @@ async function resolveLinux(options: CaptureOptions, base: Omit<CapturePlan, "vi
       if (s) geometry = { x: 0, y: 0, width: s.width, height: s.height };
     }
   }
-  let audio: AudioInput | undefined;
-  if (options.microphone) {
-    const device = typeof options.microphone === "string" ? options.microphone : "default";
-    if (hasDevice(devices, "pulse")) audio = { backend: "pulse", device };
-    else if (hasDevice(devices, "alsa")) audio = { backend: "alsa", device };
-    else warnings.push("this ffmpeg has neither pulse nor alsa input; recording without the microphone");
-  }
-  return { plans: [{ plan: { ...base, video, audio }, label: "x11grab" }], geometry, warnings, windowCapture: source.kind === "window" };
+  const { audio, systemAudio, warnings: audioWarnings } = await resolveLinuxAudio(options, devices, realRunner, env);
+  warnings.push(...audioWarnings);
+  return { plans: [{ plan: { ...base, video, audio, systemAudio }, label: "x11grab" }], geometry, warnings, windowCapture: source.kind === "window" };
 }
 
 async function resolveMac(options: CaptureOptions, base: Omit<CapturePlan, "video" | "audio">, sampler: PointerSampler, env: NodeJS.ProcessEnv): Promise<Resolved> {
@@ -242,14 +320,7 @@ async function resolveMac(options: CaptureOptions, base: Omit<CapturePlan, "vide
   let audio: AudioInput | undefined;
   if (options.microphone) {
     if (typeof options.microphone === "string") {
-      const want = options.microphone.toLowerCase();
-      const match = devices?.audio.find((d) => d.name.toLowerCase() === want) ?? devices?.audio.find((d) => d.name.toLowerCase().includes(want));
-      if (match) audio = { backend: "avfoundation", device: String(match.index) };
-      else if (/^\d+$/.test(options.microphone)) audio = { backend: "avfoundation", device: options.microphone };
-      else {
-        const names = devices?.audio.map((d) => `"${d.name}"`).join(", ") || "none listed";
-        throw new Error(`no microphone named "${options.microphone}" (available: ${names})`);
-      }
+      audio = { backend: "avfoundation", device: pickAvfoundationMicrophone(options.microphone, devices?.audio) };
     } else {
       audio = { backend: "avfoundation", device: "default" };
     }
@@ -258,6 +329,34 @@ async function resolveMac(options: CaptureOptions, base: Omit<CapturePlan, "vide
   const s = sampler.screens()[source.index];
   const geometry = s ? { x: s.x, y: s.y, width: s.width, height: s.height } : null;
   return { plans: [{ plan: { ...base, video: { backend: "avfoundation", device }, audio }, label: "avfoundation" }], geometry, warnings, windowCapture: false };
+}
+
+/**
+ * The Windows plans for `display:N`, the preferred backend first.
+ *
+ * The two backends are addressed differently, and `screens` is in Clipy's
+ * `display:N` order (main display first), which is not the order Windows
+ * enumerated them in:
+ *
+ * - ddagrab names a DXGI output by number, so it needs the number Windows
+ *   gave that screen; passing the `display:N` position instead records a
+ *   different monitor whenever the main display is not enumerated first.
+ * - gdigrab crops the virtual desktop, so it takes the screen's rectangle and
+ *   does not care about either order.
+ *
+ * Pure, so the mapping is unit tested on any OS.
+ */
+export function windowsPlans(
+  base: Omit<CapturePlan, "video" | "audio">,
+  screens: ScreenInfo[],
+  index: number,
+  audio?: AudioInput,
+): { plan: CapturePlan; label: string }[] {
+  const screen = screens[index] ?? undefined;
+  return [
+    { plan: { ...base, video: { backend: "ddagrab", outputIndex: deviceIndexFor(screens, index) }, audio }, label: "ddagrab" },
+    { plan: { ...base, video: { backend: "gdigrab", rect: screen }, audio }, label: "gdigrab" },
+  ];
 }
 
 async function resolveWindows(options: CaptureOptions, base: Omit<CapturePlan, "video" | "audio">, devices: string, sampler: PointerSampler, env: NodeJS.ProcessEnv): Promise<Resolved> {
@@ -290,15 +389,7 @@ async function resolveWindows(options: CaptureOptions, base: Omit<CapturePlan, "
     }
   }
   const geometry = screen ? { x: screen.x, y: screen.y, width: screen.width, height: screen.height } : null;
-  return {
-    plans: [
-      { plan: { ...base, video: { backend: "ddagrab", outputIndex: source.index }, audio }, label: "ddagrab" },
-      { plan: { ...base, video: { backend: "gdigrab", rect: screen ?? undefined }, audio }, label: "gdigrab" },
-    ],
-    geometry,
-    warnings,
-    windowCapture: false,
-  };
+  return { plans: windowsPlans(base, screens, source.index, audio), geometry, warnings, windowCapture: false };
 }
 
 function statOrNull(path: string): Stats | null {
@@ -321,6 +412,23 @@ export function removeFailedOutput(path: string, before: Stats | null): void {
   rmSync(path, { force: true });
 }
 
+/**
+ * Join recorded segments into the output file without re-encoding them. Paths
+ * go into the list file as forward-slash absolute paths, which ffmpeg's concat
+ * demuxer accepts on every OS (backslashes on Windows are error-prone).
+ */
+async function concatSegments(ffmpeg: string, paths: readonly string[], outPath: string, listDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const listPath = join(listDir, "concat.txt");
+  const body = paths.map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`).join("\n");
+  writeFileSync(listPath, `${body}\n`, "utf8");
+  const r = await realRunner(
+    ffmpeg,
+    ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", outPath],
+    env,
+  );
+  if (r.status !== 0) throw new Error(`ffmpeg could not join the recording's segments${r.stderr.trim() ? `: ${r.stderr.trim()}` : ""}`);
+}
+
 export interface StartOptionsInternal {
   env?: NodeJS.ProcessEnv;
 }
@@ -333,12 +441,14 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
   const fps = options.fps ?? 30;
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) throw new Error(`fps must be between 1 and 120 (got ${fps})`);
   if (options.maxSeconds !== undefined && !(options.maxSeconds > 0)) throw new Error("maxSeconds must be positive");
+  checkGain("micGain", options.micGain);
+  checkGain("systemGain", options.systemGain);
   const outPath = resolve(options.outPath);
   mkdirSync(dirname(outPath), { recursive: true });
 
   const features = await ffmpegFeatures(ffmpeg, platform, env);
   if (!features.encoder) throw new Error("this ffmpeg has no H.264 encoder (libx264); run checkCapture for install steps");
-  const base = { fps, encoder: features.encoder, maxSeconds: options.maxSeconds, cursor: options.cursor, output: outPath };
+  const base = { fps, encoder: features.encoder, quality: options.quality, amixNormalize: features.amixNormalize, micGain: options.micGain, systemGain: options.systemGain, maxSeconds: options.maxSeconds, cursor: options.cursor, output: outPath };
 
   const xDisplay = options.xDisplay ?? env.DISPLAY;
   const sampler = startPointerSampler(platform, { xDisplay, env });
@@ -358,11 +468,14 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
 
   const warnings = [...resolved.warnings];
   const existingOutput = statOrNull(outPath);
+  const launchEnv = platform === "linux" ? xEnv(env, xDisplay) : env;
   let launched: Launched | null = null;
+  let chosenPlan: CapturePlan | null = null;
   let lastError: StartError | null = null;
   for (const { plan, label } of resolved.plans) {
     try {
-      launched = await launch(ffmpeg, buildFfmpegArgs(plan), platform === "linux" ? xEnv(env, xDisplay) : env);
+      launched = await launch(ffmpeg, plan, launchEnv);
+      chosenPlan = plan;
       if (lastError) warnings.push(`${resolved.plans[0].label} could not start, recorded with ${label} instead: ${tail(lastError.stderr, 2)}`);
       break;
     } catch (err) {
@@ -370,7 +483,7 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
       lastError = err;
     }
   }
-  if (!launched) {
+  if (!launched || !chosenPlan) {
     await sampler.stop();
     removeFailedOutput(outPath, existingOutput);
     const detail = tail(lastError?.stderr ?? "");
@@ -378,80 +491,218 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
     throw new Error(`${lastError?.message ?? "ffmpeg did not start"}${detail ? `:\n${detail}` : ""}${hint}`);
   }
 
-  const l = launched;
+  const resumePlan: CapturePlan = chosenPlan;
+  // A capture is one or more recorded segments. Without a pause it is a single
+  // segment written straight to outPath; pause() ends the current segment and
+  // resume() records the next one into a scratch directory, and stop() joins
+  // them. Each segment's file is closed before the next one begins.
+  interface Segment {
+    path: string;
+    startedAt: number;
+    endedAt: number;
+    exit: { code: number | null; signal: NodeJS.Signals | null; at: number };
+    stderr: string;
+    videoMs?: number;
+  }
+
+  let active: Launched | null = launched;
+  let activePath = outPath;
+  let paused = false;
+  const segments: Segment[] = [];
+  let segDir: string | null = null;
   let stopRequestedAt: number | null = null;
   let finished: Promise<CaptureResult> | null = null;
   let aborted: Promise<void> | null = null;
-  const ended = l.exited.then(() => undefined);
+
+  // `ended` resolves when a recording segment exits on its own (maxSeconds or a
+  // failure), not when one is ended for a pause or stop; the WeakSet marks the
+  // segments ended deliberately so the watcher ignores their exit.
+  let markEnded: () => void = () => {};
+  const ended = new Promise<void>((r) => {
+    markEnded = r;
+  });
+  const intentional = new WeakSet<Launched>();
+  const watch = (seg: Launched): void =>
+    void seg.exited.then(() => {
+      if (!intentional.has(seg)) markEnded();
+    });
+  watch(launched);
+
+  // pause(), resume(), stop() and abort() all mutate the segment state, so they
+  // run one at a time through this queue.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = queue.then(fn);
+    queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  const segmentDir = (): string => (segDir ??= mkdtempSync(join(dirname(outPath), ".clipy-seg-")));
+
+  /** End the active recorder and keep its file as a finished segment. */
+  const finalizeActive = async (requestedAt: number): Promise<void> => {
+    const seg = active;
+    if (!seg) return;
+    active = null;
+    intentional.add(seg);
+    await stopFfmpeg(seg);
+    const exit = await seg.exited;
+    segments.push({
+      path: activePath,
+      startedAt: seg.startedAt,
+      endedAt: Math.max(seg.startedAt, Math.min(exit.at, requestedAt)),
+      exit,
+      stderr: seg.stderr(),
+    });
+  };
+
+  const pauseNow = async (): Promise<void> => {
+    if (paused || !active) return;
+    await finalizeActive(Date.now());
+    // Move the first segment off the output name so resume() and stop() can
+    // build the final file there.
+    if (segments.length === 1 && segments[0].path === outPath && statOrNull(outPath)) {
+      const moved = join(segmentDir(), "seg-0.mp4");
+      renameSync(outPath, moved);
+      segments[0].path = moved;
+    }
+    paused = true;
+  };
+
+  const resumeNow = async (): Promise<void> => {
+    if (!paused) return;
+    let maxSeconds = options.maxSeconds;
+    if (maxSeconds !== undefined) {
+      const recordedSec = segments.reduce((n, s) => n + Math.max(0, s.endedAt - s.startedAt), 0) / 1000;
+      maxSeconds = Math.max(0.1, maxSeconds - recordedSec);
+    }
+    const path = join(segmentDir(), `seg-${segments.length}.mp4`);
+    const next = await launch(ffmpeg, { ...resumePlan, output: path, maxSeconds }, launchEnv);
+    active = next;
+    activePath = path;
+    paused = false;
+    watch(next);
+  };
 
   const finish = async (): Promise<CaptureResult> => {
     if (stopRequestedAt === null) stopRequestedAt = Date.now();
-    await stopFfmpeg(l);
-    const exit = await l.exited;
+    // True when a segment is still recording at stop(); false if we are paused.
+    const wasRecording = active !== null;
+    if (active) await finalizeActive(stopRequestedAt);
+    markEnded();
     const { samples, warnings: sidecarWarnings } = await sampler.stop();
     warnings.push(...sidecarWarnings);
-    let size = 0;
     try {
-      size = statSync(outPath).size;
-    } catch {
-      // handled below
-    }
-    if (size === 0) throw new Error(`ffmpeg wrote no video${tail(l.stderr()) ? `:\n${tail(l.stderr())}` : ""}`);
-    const selfStopped = exit.at < stopRequestedAt;
-    if (selfStopped) {
-      const hitLimit = options.maxSeconds !== undefined && exit.at - l.startedAt >= options.maxSeconds * 1000 - 1500 && exit.code === 0;
-      if (!hitLimit) {
-        warnings.push(
-          resolved.windowCapture
-            ? "the window changed size or closed, so the recording stopped early"
-            : `ffmpeg stopped early (exit ${exit.code ?? exit.signal}): ${tail(l.stderr(), 3)}`,
-        );
+      const noVideo = () => {
+        const stderr = segments.at(-1)?.stderr ?? "";
+        return new Error(`ffmpeg wrote no video${tail(stderr) ? `:\n${tail(stderr)}` : ""}`);
+      };
+      const kept = segments.filter((s) => (statOrNull(s.path)?.size ?? 0) > 0);
+      if (kept.length === 0) throw noVideo();
+
+      // Each segment's real video length places the next one on the timeline.
+      const infos = await Promise.all(kept.map((s) => probe(s.path, realRunner, env)));
+      kept.forEach((s, i) => {
+        const d = infos[i]?.durationMs;
+        if (d != null) s.videoMs = d;
+      });
+      if (kept.length === 1) {
+        if (kept[0].path !== outPath) renameSync(kept[0].path, outPath);
+      } else {
+        await concatSegments(ffmpeg, kept.map((s) => s.path), outPath, segmentDir(), env);
       }
-    } else if (exit.code !== 0 && exit.code !== 255) {
-      warnings.push(`ffmpeg exited with ${exit.code ?? exit.signal}; the file was kept up to its last complete fragment`);
+      if ((statOrNull(outPath)?.size ?? 0) === 0) throw noVideo();
+
+      const recordedMs = kept.reduce((n, s) => n + Math.max(0, s.endedAt - s.startedAt), 0);
+      // Only the segment that was recording at stop() can have ended early or
+      // crashed; a segment ended by pause() stopped on purpose.
+      const recording = wasRecording ? segments[segments.length - 1] : undefined;
+      const live = recording && kept.includes(recording) ? recording : undefined;
+      if (live) {
+        const selfStopped = live.exit.at < stopRequestedAt;
+        if (selfStopped) {
+          const hitLimit = options.maxSeconds !== undefined && recordedMs >= options.maxSeconds * 1000 - 1500 && live.exit.code === 0;
+          if (!hitLimit) {
+            warnings.push(
+              resolved.windowCapture
+                ? "the window changed size or closed, so the recording stopped early"
+                : `ffmpeg stopped early (exit ${live.exit.code ?? live.exit.signal}): ${tail(live.stderr, 3)}`,
+            );
+          }
+        } else if (live.exit.code !== 0 && live.exit.code !== 255) {
+          warnings.push(`ffmpeg exited with ${live.exit.code ?? live.exit.signal}; the file was kept up to its last complete fragment`);
+        }
+      }
+
+      const info = await probe(outPath, realRunner, env);
+      let durationMs = info?.durationMs ?? null;
+      if (durationMs === null) {
+        durationMs = kept.reduce((n, s) => n + Math.max(0, s.videoMs ?? s.endedAt - s.startedAt), 0);
+        warnings.push("ffprobe was unavailable; the duration comes from the wall clock");
+      }
+      const timeline: RecordedSegment[] = kept.map((s) => ({ startedAt: s.startedAt, endedAt: s.endedAt, videoMs: s.videoMs }));
+      const interactions = samplesToEventsInSegments(samples, timeline, durationMs);
+      // Measured against when the last segment stopped: samples are not taken while paused.
+      const pointerGap = pointerGapWarning(samples, kept[kept.length - 1].endedAt);
+      if (pointerGap) warnings.push(pointerGap);
+      let geometry: CaptureGeometry | null = resolved.geometry ? { ...resolved.geometry } : null;
+      if (!geometry && platform !== "darwin" && info?.width && info.height) {
+        geometry = { x: 0, y: 0, width: info.width, height: info.height };
+      }
+      if (geometry && info?.width && info.height) {
+        geometry.output_width = info.width;
+        geometry.output_height = info.height;
+      }
+      return { path: outPath, durationMs, interactions, geometry, warnings };
+    } finally {
+      if (segDir) rmSync(segDir, { recursive: true, force: true });
     }
-    const info = await probe(outPath, realRunner, env);
-    const endedAt = Math.min(exit.at, stopRequestedAt);
-    let durationMs = info?.durationMs ?? null;
-    if (durationMs === null) {
-      durationMs = Math.max(0, endedAt - l.startedAt);
-      warnings.push("ffprobe was unavailable; the duration comes from the wall clock");
-    }
-    const interactions = samplesToEvents(samples, l.startedAt, l.startedAt + durationMs);
-    let geometry: CaptureGeometry | null = resolved.geometry ? { ...resolved.geometry } : null;
-    if (!geometry && platform !== "darwin" && info?.width && info.height) {
-      geometry = { x: 0, y: 0, width: info.width, height: info.height };
-    }
-    if (geometry && info?.width && info.height) {
-      geometry.output_width = info.width;
-      geometry.output_height = info.height;
-    }
-    return { path: outPath, durationMs, interactions, geometry, warnings };
   };
 
   return {
-    startedAt: l.startedAt,
+    startedAt: launched.startedAt,
     ended,
+    pause() {
+      if (aborted) return aborted.then(() => Promise.reject(new Error("the capture was aborted")));
+      if (finished) return Promise.reject(new Error("the capture has already stopped"));
+      return serial(pauseNow);
+    },
+    resume() {
+      if (aborted) return aborted.then(() => Promise.reject(new Error("the capture was aborted")));
+      if (finished) return Promise.reject(new Error("the capture has already stopped"));
+      return serial(resumeNow);
+    },
     // Both are idempotent: a second stop() returns the first one's result,
     // a second abort() waits for the first. stop() after abort() rejects
     // (there is no file any more); abort() after stop() leaves the finished
     // file alone and only waits for stop() to settle.
     stop() {
       if (aborted) return aborted.then(() => Promise.reject(new Error("the capture was aborted")));
-      finished ??= finish();
+      finished ??= serial(finish);
       return finished;
     },
     abort() {
       if (finished) return finished.then(() => undefined, () => undefined);
-      aborted ??= (async () => {
+      aborted ??= serial(async () => {
         if (stopRequestedAt === null) stopRequestedAt = Date.now();
-        if (l.child.exitCode === null && l.child.signalCode === null) {
-          l.child.kill("SIGKILL");
-          await l.exited;
+        if (active) {
+          const seg = active;
+          active = null;
+          intentional.add(seg);
+          if (seg.child.exitCode === null && seg.child.signalCode === null) {
+            seg.child.kill("SIGKILL");
+            await seg.exited;
+          }
         }
+        markEnded();
         await sampler.stop();
         rmSync(outPath, { force: true });
-      })();
+        for (const s of segments) rmSync(s.path, { force: true });
+        if (segDir) rmSync(segDir, { recursive: true, force: true });
+      });
       return aborted;
     },
   };

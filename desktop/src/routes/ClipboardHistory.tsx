@@ -390,6 +390,8 @@ export default function ClipboardHistory() {
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [editing, setEditing] = useState<{ id: number; draft: string } | null>(null);
+  // Clearing cannot be undone, so it takes a second, explicit click.
+  const [confirmingClear, setConfirmingClear] = useState(false);
   // The key is taken from other apps (paste as plain text), so the first
   // open says it can be moved.
   const [hintKey, setHintKey] = useState<string | null>(null);
@@ -444,6 +446,7 @@ export default function ClipboardHistory() {
         setError(null);
         setMenu(null);
         setEditing(null);
+        setConfirmingClear(false);
         refresh();
         inputRef.current?.focus();
       }),
@@ -466,6 +469,7 @@ export default function ClipboardHistory() {
   }, [visible.length]);
 
   useEffect(() => setSelected(0), [query, filter]);
+  useEffect(() => setConfirmingClear(false), [query, filter]);
   useEffect(() => setRenderCount(RENDER_PAGE), [query, filter]);
   useEffect(() => {
     if (selected >= renderCount - RENDER_AHEAD) renderMore();
@@ -486,6 +490,11 @@ export default function ClipboardHistory() {
     }),
     [entries],
   );
+  // What Clear all deletes: everything but favorites, whatever tab is open.
+  const clearable = counts.all - counts.favorites;
+  useEffect(() => {
+    if (clearable === 0) setConfirmingClear(false);
+  }, [clearable]);
   const favoriteCount = useMemo(() => visible.filter((e) => e.favorite).length, [visible]);
   // Favorites and the rest get their own headings, unless the list is only
   // favorites already.
@@ -561,6 +570,7 @@ export default function ClipboardHistory() {
     if (e.key === "Escape") {
       e.preventDefault();
       if (menu) setMenu(null);
+      else if (confirmingClear) setConfirmingClear(false);
       else void hideClipboardHistory();
     } else if (
       e.key === "ArrowDown" ||
@@ -667,16 +677,39 @@ export default function ClipboardHistory() {
               <span className="text-[11px] tabular-nums opacity-75">{counts[f]}</span>
             </button>
           ))}
-          {entries.some((e) => !e.favorite) && (
-            <button
-              type="button"
-              title={t("clipboard.clearAllTitle")}
-              onClick={() => void clearClipboardHistory().then(refresh).catch(fail)}
-              className="ml-auto rounded-md px-1.5 py-1 text-[12px] font-semibold text-ink-muted hover:bg-row hover:text-ink-text"
-            >
-              {t("clipboard.clearAll")}
-            </button>
-          )}
+          {clearable > 0 &&
+            (confirmingClear ? (
+              <span className="ml-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  title={t("clipboard.clearAllTitle")}
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    clearClipboardHistory().then(refresh).catch(fail);
+                  }}
+                  className="rounded-md px-1.5 py-1 text-[12px] font-semibold text-status-error hover:bg-row"
+                >
+                  {t("clipboard.clearAllConfirm", { count: clearable })}
+                </button>
+                {/* Last, where Clear all was: a double click cancels. */}
+                <button
+                  type="button"
+                  onClick={() => setConfirmingClear(false)}
+                  className="rounded-md px-1.5 py-1 text-[12px] font-semibold text-ink-muted hover:bg-row hover:text-ink-text"
+                >
+                  {t("clipboard.cancel")}
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                title={t("clipboard.clearAllTitle")}
+                onClick={() => setConfirmingClear(true)}
+                className="ml-auto rounded-md px-1.5 py-1 text-[12px] font-semibold text-ink-muted hover:bg-row hover:text-ink-text"
+              >
+                {t("clipboard.clearAll")}
+              </button>
+            ))}
         </nav>
       </header>
 

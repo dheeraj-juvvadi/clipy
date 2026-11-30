@@ -265,7 +265,7 @@ export default function AreaSelect() {
 
       {adjusting && (
         <div className="pointer-events-none absolute left-1/2 top-10 z-10 -translate-x-1/2 rounded-full border border-white/15 bg-ink-950/90 px-4 py-2 text-xs font-medium text-stone-100 shadow-lg">
-          Drag the corners to resize, drag inside to move — Enter to confirm, Esc to cancel
+          {t("adjustHint")}
         </div>
       )}
 

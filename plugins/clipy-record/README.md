@@ -78,11 +78,11 @@ choice is kept for next time; Local is the default.
 - **Local**: the button records through the Clipy app and the recording stays
   on your computer. Claude reads the file.
 - **Cloud** (Record with Clipy is the highlighted button): the Clipy app
-  records and uploads it, and Claude gets the share link.
+  records and uploads it, and Claude gets the share link. Clipy needs to be
+  signed in on this computer (`clipy login`).
 
 With more than one screen, the button records the screen Claude Code is on
-(the Claude app, your terminal or your editor), not the primary one. Clipy needs to be signed in on this computer
-  (`clipy login`).
+(the Claude app, your terminal or your editor), not the primary one.
 
 When Claude Code itself runs in a cloud session, it can't see your screen, so
 the band switches to Cloud by itself. Press **Record with Clipy**, then record

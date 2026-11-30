@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useLanguageChoice, type Locale } from "../lib/i18n";
 import { formatBytes } from "../vendor/i18n/format";
 import { invoke } from "@tauri-apps/api/core";
@@ -116,11 +116,11 @@ function transcriptionLabel(option: TranscriptionOption, t: DesktopT): string {
 }
 
 const FIELD =
-  "w-full rounded-xl bg-row px-3 py-2 text-[14px] text-ink-text placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-flash-500/50";
+  "w-full rounded-xl bg-row px-3 py-2 text-[14px] text-ink-text placeholder:text-ink-muted";
 const SMALL_BUTTON =
   "rounded-lg bg-row px-2.5 py-1 text-[12px] font-medium text-ink-text hover:bg-row-hover disabled:opacity-50";
 const SAVE_BUTTON =
-  "rounded-lg bg-flash-500 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-flash-600 disabled:opacity-50";
+  "rounded-lg bg-flash-500 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-flash-600 aria-disabled:opacity-50 disabled:opacity-50";
 
 /** A key field that never shows a stored key: "Saved" plus Replace and Remove. */
 function KeyField({
@@ -142,6 +142,23 @@ function KeyField({
   optional?: boolean;
   t: DesktopT;
 }) {
+  const hintId = useId();
+  const inputLabel = optional ? t("local.preferences.key.optional", { label }) : label;
+  const input = useRef<HTMLInputElement>(null);
+  const replaceButton = useRef<HTMLButtonElement>(null);
+  const moveFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    (replacing ? input.current : replaceButton.current)?.focus();
+  }, [replacing]);
+
+  const editKey = (edit: boolean) => {
+    moveFocus.current = true;
+    if (!edit) onDraft("");
+    onReplace(edit);
+  };
+
   if (hasKey && !replacing) {
     return (
       <div className="flex items-center gap-2">
@@ -149,7 +166,7 @@ function KeyField({
           <Icon name="check" size={14} className="shrink-0 text-status-ok" />
           {t("local.preferences.key.saved", { label })}
         </span>
-        <button type="button" className={SMALL_BUTTON} onClick={() => onReplace(true)}>
+        <button ref={replaceButton} type="button" aria-label={t("local.preferences.key.replaceLabel", { label })} className={SMALL_BUTTON} onClick={() => editKey(true)}>
           {t("local.preferences.key.replace")}
         </button>
       </div>
@@ -158,23 +175,57 @@ function KeyField({
   return (
     <div className="space-y-1.5">
       <input
+        ref={input}
         type="password"
         autoComplete="off"
         spellCheck={false}
-        aria-label={label}
-        placeholder={optional ? t("local.preferences.key.optional", { label }) : label}
+        aria-label={inputLabel}
+        aria-describedby={hasKey ? hintId : undefined}
+        placeholder={inputLabel}
         value={draft}
         onChange={(event) => onDraft(event.target.value)}
         className={FIELD}
       />
       {hasKey && (
         <div className="flex items-center gap-3 text-[12px]">
-          <button type="button" className="font-medium text-sheet-link hover:underline" onClick={() => { onDraft(""); onReplace(false); }}>
+          <button type="button" aria-label={t("local.preferences.key.keepLabel", { label })} className="font-medium text-sheet-link hover:underline" onClick={() => editKey(false)}>
             {t("local.preferences.key.keep")}
           </button>
-          <span className="text-ink-secondary">{t("local.preferences.key.removeHint")}</span>
+          <span id={hintId} className="text-ink-secondary">{t("local.preferences.key.removeHint")}</span>
         </div>
       )}
+    </div>
+  );
+}
+
+type SaveMessage = { tone: "ok" | "error"; text: string };
+
+function SaveRow({ section, message, saving, dirty = true, onSave, t }: {
+  section: "model" | "transcription";
+  message: SaveMessage | null;
+  saving: boolean;
+  dirty?: boolean;
+  onSave: () => Promise<void>;
+  t: DesktopT;
+}) {
+  const action = saving ? t("local.preferences.saving") : t("local.preferences.save");
+  return (
+    <div className="flex items-center justify-end gap-3">
+      <div className="min-w-0 flex-1 text-[12px] leading-snug">
+        <span role="status" className="text-status-ok">{message?.tone === "ok" && message.text}</span>
+        <span role="alert" className="text-status-error">{message?.tone === "error" && message.text}</span>
+      </div>
+      <button
+        type="button"
+        className={SAVE_BUTTON}
+        aria-label={t(`local.preferences.${section}.saveLabel`, { action })}
+        aria-disabled={saving || !dirty}
+        aria-busy={saving || undefined}
+        tabIndex={dirty ? undefined : -1}
+        onClick={() => { if (!saving && dirty) void onSave(); }}
+      >
+        {action}
+      </button>
     </div>
   );
 }
@@ -195,7 +246,7 @@ function ModelProviderSection({
   const [keyDraft, setKeyDraft] = useState("");
   const [replacingKey, setReplacingKey] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [message, setMessage] = useState<SaveMessage | null>(null);
   const info = PROVIDERS.find((p) => p.value === preset) ?? PROVIDERS[0];
   // A stored key belongs to the stored provider; a newly picked one starts empty.
   const hasKey = stored.hasApiKey && preset === stored.preset;
@@ -303,16 +354,7 @@ function ModelProviderSection({
             className={FIELD}
           />
         )}
-        <div className="flex items-center justify-end gap-3">
-          {message && (
-            <span role={message.tone === "error" ? "alert" : "status"} className={`min-w-0 flex-1 text-[12px] leading-snug ${message.tone === "error" ? "text-status-error" : "text-status-ok"}`}>
-              {message.text}
-            </span>
-          )}
-          <button type="button" className={SAVE_BUTTON} disabled={saving} onClick={() => void save()}>
-            {saving ? t("local.preferences.saving") : t("local.preferences.save")}
-          </button>
-        </div>
+        <SaveRow section="model" message={message} saving={saving} onSave={save} t={t} />
       </div>
     </SettingRow>
   );
@@ -331,46 +373,68 @@ function ModelDownload({
   locale: Locale;
   t: DesktopT;
 }) {
+  const group = useRef<HTMLDivElement>(null);
+  const description = useId();
   if (!status) return null;
-  if (status.installed) {
-    return (
-      <p className="flex items-center gap-1.5 text-[13px] text-ink-secondary">
-        <Icon name="check" size={14} className="shrink-0 text-status-ok" />
-        {t("local.preferences.download.installed", { device: deviceName })}
-      </p>
-    );
-  }
-  const running = status.downloading || progress?.stage === "downloading" || progress?.stage === "verifying";
-  if (running) {
-    const total = progress?.totalBytes || status.sizeBytes;
-    const received = progress?.receivedBytes ?? 0;
-    const ratio = total > 0 ? Math.min(1, received / total) : 0;
-    return (
-      <div className="space-y-1.5" role="status">
-        <div className="h-1.5 overflow-hidden rounded-full bg-row">
-          <div className="h-full rounded-full bg-flash-500 transition-[width]" style={{ width: `${Math.round(ratio * 100)}%` }} />
-        </div>
-        <p className="text-[12px] text-ink-secondary">
-          {progress?.stage === "verifying"
-            ? t("local.preferences.download.verifying")
-            : t("local.preferences.download.downloading", {
-                received: formatBytes(locale, received),
-                total: formatBytes(locale, total),
-              })}
-        </p>
-      </div>
-    );
-  }
+  const running = !status.installed && (status.downloading || progress?.stage === "downloading" || progress?.stage === "verifying");
+  const verifying = progress?.stage === "verifying";
+  const total = progress?.totalBytes || status.sizeBytes;
+  const received = progress?.receivedBytes ?? 0;
+  const percent = total > 0 ? Math.min(100, received * 100 / total) : undefined;
+  const label = t(`local.preferences.download.models.${status.id}`);
+  const progressText = verifying
+    ? t("local.preferences.download.verifying")
+    : t("local.preferences.download.downloading", {
+        received: formatBytes(locale, received),
+        total: formatBytes(locale, total),
+      });
+  // Announce ten-percent steps. The bar exposes the current download size on demand.
+  const milestone = percent === undefined
+    ? t("local.preferences.download.started", { label })
+    : t("local.preferences.download.milestone", { label, percent: Math.floor(percent / 10) / 10 });
+  const failure = progress?.stage === "failed" ? progress.error : null;
+
   return (
-    <div className="flex items-center gap-2">
-      <span className="min-w-0 flex-1 text-[13px] text-ink-secondary">
-        {progress?.stage === "failed" && progress.error
-          ? progress.error
-          : t("local.preferences.download.notDownloaded", { size: formatBytes(locale, status.sizeBytes) })}
-      </span>
-      <button type="button" className={SAVE_BUTTON} onClick={onDownload}>
-        {t("local.preferences.download.button")}
-      </button>
+    <div ref={group} role="group" aria-label={label} tabIndex={-1}>
+      <div role="status" aria-atomic="true">
+        {status.installed && (
+          <p className="flex items-center gap-1.5 text-[13px] text-ink-secondary">
+            <Icon name="check" size={14} className="shrink-0 text-status-ok" />
+            {t("local.preferences.download.installed", { device: deviceName })}
+          </p>
+        )}
+        {running && <span className="sr-only">{verifying ? progressText : milestone}</span>}
+      </div>
+      {running && (
+        <div className="space-y-1.5">
+          <div
+            role="progressbar"
+            aria-label={label}
+            aria-valuenow={verifying || percent === undefined ? undefined : Math.round(percent)}
+            aria-valuetext={progressText}
+            className="h-1.5 overflow-hidden rounded-full bg-row"
+          >
+            <div className="h-full rounded-full bg-flash-500 transition-[width]" style={{ width: `${Math.round(percent ?? 0)}%` }} />
+          </div>
+          <p aria-hidden="true" className="text-[12px] text-ink-secondary">{progressText}</p>
+        </div>
+      )}
+      {!status.installed && !running && (
+        <div className="flex items-center gap-2">
+          <span id={description} role={failure ? "alert" : undefined} className="min-w-0 flex-1 text-[13px] text-ink-secondary">
+            {failure || t("local.preferences.download.notDownloaded", { size: formatBytes(locale, status.sizeBytes) })}
+          </span>
+          <button
+            type="button"
+            className={SAVE_BUTTON}
+            aria-label={t("local.preferences.download.buttonLabel", { label })}
+            aria-describedby={description}
+            onClick={() => { group.current?.focus(); onDownload(); }}
+          >
+            {t("local.preferences.download.button")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -391,7 +455,7 @@ function TranscriptionSection({
   const [keyDraft, setKeyDraft] = useState("");
   const [replacingKey, setReplacingKey] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [message, setMessage] = useState<SaveMessage | null>(null);
   const [models, setModels] = useState<LocalModelStatusDto[]>([]);
   const [progress, setProgress] = useState<LocalModelProgressDto | null>(null);
   const option = TRANSCRIPTION_OPTIONS.find((o) => o.value === choice) ?? TRANSCRIPTION_OPTIONS[0];
@@ -523,27 +587,19 @@ function TranscriptionSection({
             className={FIELD}
           />
         )}
-        <div className="flex items-center justify-end gap-3">
-          {message && (
-            <span role={message.tone === "error" ? "alert" : "status"} className={`min-w-0 flex-1 text-[12px] leading-snug ${message.tone === "error" ? "text-status-error" : "text-status-ok"}`}>
-              {message.text}
-            </span>
-          )}
-          <button type="button" className={SAVE_BUTTON} disabled={saving || !dirty} onClick={() => void save()}>
-            {saving ? t("local.preferences.saving") : t("local.preferences.save")}
-          </button>
-        </div>
+        <SaveRow section="transcription" message={message} saving={saving} dirty={dirty} onSave={save} t={t} />
       </div>
     </SettingRow>
   );
 }
 
 function LinkRow({ label, hint, onClick }: { label: string; hint: string; onClick: () => void }) {
+  const id = useId();
   return (
-    <button type="button" onClick={onClick} className="flex w-full items-center gap-3 border-b border-subtle px-5 py-3 text-left hover:bg-row">
+    <button type="button" aria-labelledby={id} aria-describedby={`${id}-hint`} onClick={onClick} className="flex w-full items-center gap-3 border-b border-subtle px-5 py-3 text-left hover:bg-row">
       <span className="min-w-0 flex-1">
-        <span className="block text-[15px] font-semibold text-ink-text">{label}</span>
-        <span className="block text-[12px] text-ink-secondary">{hint}</span>
+        <span id={id} className="block text-[15px] font-semibold text-ink-text">{label}</span>
+        <span id={`${id}-hint`} className="block text-[12px] text-ink-secondary">{hint}</span>
       </span>
       <Icon name="external" size={18} className="text-ink-secondary" />
     </button>
@@ -580,7 +636,7 @@ export function LocalPreferences({ version, onWhatsNew }: { version: string | nu
           <TranscriptionSection settings={settings} onSaved={setSettings} t={t} />
         </>
       ) : (
-        <p className="px-5 py-3 text-[12px] text-ink-secondary">{loadError ?? t("local.preferences.loading")}</p>
+        <p role={loadError ? "alert" : "status"} className="px-5 py-3 text-[12px] text-ink-secondary">{loadError ?? t("local.preferences.loading")}</p>
       )}
       <div className="px-5 pt-3">
         <Notice tone="info">

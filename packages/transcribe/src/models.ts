@@ -24,6 +24,8 @@ export interface ModelFile {
   archive?: { members: Array<{ name: string; path: string; sha256: string }> };
 }
 
+type ModelFileDigest = Pick<ModelFile, "path" | "sha256">;
+
 export interface LocalModel {
   label: string;
   /** SPDX id of the model weights' license. */
@@ -116,6 +118,7 @@ export const LOCAL_MODELS: Record<LocalModelId, LocalModel> = {
 };
 
 const MARKER = ".installed.json";
+const TERMINATE_GRACE_MS = 1000;
 
 /** Read an env var, treating an empty or blank value as unset. */
 function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -151,8 +154,12 @@ export function modelFilePaths(model: LocalModelId, dir: string): Record<string,
   return out;
 }
 
+function unknownModelError(model: string): Error {
+  return new Error(`Unknown local model "${model}". Available models: ${Object.keys(LOCAL_MODELS).join(", ")}`);
+}
+
 export function modelStatus(model: LocalModelId, modelDir?: string): { installed: boolean; dir: string } {
-  if (!(model in LOCAL_MODELS)) throw new Error(`Unknown local model "${model}"`);
+  if (!(model in LOCAL_MODELS)) throw unknownModelError(model);
   const dir = join(modelDir ?? defaultModelDir(), model);
   let installed = false;
   try {
@@ -200,7 +207,7 @@ export class ModelWriteError extends Error {
         ? "the disk is full"
         : code === "EDQUOT"
           ? "the disk quota is used up"
-          : code === "EACCES" || code === "EPERM" || code === "EROFS"
+          : code === "EACCES" || code === "EPERM" || code === "EROFS" || code === "ENOTDIR" || code === "EEXIST"
             ? "the folder cannot be written to"
             : "the file could not be written";
     super(`Could not save ${what} to ${dest}: ${why}${code ? ` (${code})` : ""}. Nothing was installed.`, { cause });
@@ -270,13 +277,17 @@ async function sizeOf(path: string): Promise<number> {
 }
 
 /** Feed a file on disk into `hash`, in chunks. */
-async function hashFile(path: string, hash: Hash): Promise<void> {
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+async function hashFile(path: string, hash: Hash, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw cancelled();
+  for await (const chunk of createReadStream(path)) {
+    if (signal?.aborted) throw cancelled();
+    hash.update(chunk as Buffer);
+  }
 }
 
-async function fileMatches(path: string, sha256: string): Promise<boolean> {
+async function fileMatches(path: string, sha256: string, signal?: AbortSignal): Promise<boolean> {
   const hash = createHash("sha256");
-  await hashFile(path, hash);
+  await hashFile(path, hash, signal);
   return hash.digest("hex") === sha256.toLowerCase();
 }
 
@@ -347,6 +358,20 @@ async function transfer(
   }
 }
 
+async function writeAll(fh: FileHandle, data: Uint8Array): Promise<void> {
+  let written = 0;
+  while (written < data.byteLength) {
+    // Pass a single-argument slice so Node's FileHandle.write and 1-arg test
+    // wrappers write from `written` without overwriting or ignoring offsets.
+    const result = await fh.write(written === 0 ? data : data.subarray(written));
+    const bytesWritten = result?.bytesWritten;
+    if (typeof bytesWritten !== "number" || !Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+      throw new Error("Short disk write made no progress");
+    }
+    written += bytesWritten;
+  }
+}
+
 async function saveVerified(
   res: Response,
   dest: string,
@@ -396,7 +421,7 @@ async function saveVerified(
       }
       hash.update(value);
       try {
-        await fh.write(value);
+        await writeAll(fh, value);
       } catch (err) {
         // A disk error is not a dropped connection: say what really failed.
         await reader.cancel().catch(() => undefined);
@@ -487,15 +512,25 @@ export async function extractArchiveMembers(
     temp: join(outDir, `.${member.path}.${randomBytes(4).toString("hex")}.tmp`),
   }));
   try {
+    const cancel = new Int32Array(new SharedArrayBuffer(4));
     const worker = new Worker(new URL("./tar.mjs", import.meta.url), {
-      workerData: { archivePath, members: staged },
+      workerData: { archivePath, members: staged, cancel },
       execArgv: [],
     });
     await new Promise<void>((resolve, reject) => {
       let failure: Error | undefined;
-      const abort = () => { void worker.terminate(); };
+      let terminateTimer: ReturnType<typeof setTimeout> | undefined;
+      const abort = () => {
+        Atomics.store(cancel, 0, 1);
+        if (!terminateTimer) {
+          terminateTimer = setTimeout(() => void worker.terminate(), TERMINATE_GRACE_MS);
+          terminateTimer.unref();
+        }
+      };
       signal?.addEventListener("abort", abort, { once: true });
-      worker.once("message", (result: { checksum?: string; missing?: string[] }) => {
+      if (signal?.aborted) abort();
+      worker.once("message", (result: { checksum?: string; missing?: string[]; aborted?: boolean }) => {
+        if (result.aborted) return;
         if (result.checksum) failure = new ChecksumError(`${label} (${result.checksum})`);
         else if (result.missing?.length) failure = new Error(`The ${label} archive is missing ${result.missing.join(", ")}`);
       });
@@ -504,6 +539,7 @@ export async function extractArchiveMembers(
       });
       // Wait for exit even on cancellation, so Windows can remove closed staging files.
       worker.once("exit", (code) => {
+        clearTimeout(terminateTimer);
         signal?.removeEventListener("abort", abort);
         if (signal?.aborted) reject(cancelled());
         else if (failure) reject(failure);
@@ -520,18 +556,23 @@ export async function extractArchiveMembers(
   }
 }
 
-/** True when an earlier attempt already unpacked every member of an archive, each with the right checksum. */
-async function membersUnpacked(stage: string, members: Array<{ path: string; sha256: string }>): Promise<boolean> {
-  for (const m of members) {
-    const path = join(stage, m.path);
-    if (!existsSync(path) || !(await fileMatches(path, m.sha256))) return false;
+/** Check the files that should remain on disk, including unpacked archive members. */
+async function filesMatch(dir: string, files: ModelFileDigest[], signal?: AbortSignal): Promise<boolean> {
+  for (const file of files) {
+    const path = join(dir, file.path);
+    try {
+      if (!(await stat(path)).isFile() || !(await fileMatches(path, file.sha256, signal))) return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
   }
   return true;
 }
 
 /**
  * Download, verify and install a model. Returns its folder. Safe to call
- * again: an installed model is returned as is.
+ * again: a verified install is reused and damaged files trigger a fresh install.
  *
  * An interrupted download picks up where it stopped on the next call, in
  * this process or a later one: files that finished and verified are kept,
@@ -545,15 +586,31 @@ export async function downloadModel(
   options: { modelDir?: string; signal?: AbortSignal; onProgress?: (fraction: number) => void } = {},
 ): Promise<string> {
   const spec = LOCAL_MODELS[model];
-  if (!spec) throw new Error(`Unknown local model "${model}"`);
+  if (!spec) throw unknownModelError(model);
   const root = options.modelDir ?? defaultModelDir();
   const status = modelStatus(model, root);
-  if (status.installed) {
+  const installedFiles = spec.files.flatMap<ModelFileDigest>((file) => file.archive?.members ?? [file]);
+  if (status.installed && (await filesMatch(status.dir, installedFiles, options.signal))) {
     options.onProgress?.(1);
     return status.dir;
   }
-  await mkdir(root, { recursive: true });
-  const stage = await claimStage(root, model);
+  if (options.signal?.aborted) {
+    try {
+      options.onProgress?.(0);
+    } catch {
+      // Already aborted: match try/catch behavior by surfacing AbortError.
+    }
+    throw cancelled();
+  }
+  // Creating the folder is part of installing the model: report a bad, full or read-only
+  // destination the same way as a failed write, not as a raw syscall error.
+  let stage: string;
+  try {
+    await mkdir(root, { recursive: true });
+    stage = await claimStage(root, model);
+  } catch (err) {
+    throw new ModelWriteError(spec.label, root, err);
+  }
   activeStages.add(stage);
   const hasArchive = spec.files.some((f) => f.archive);
   const total = spec.files.reduce((n, f) => n + (f.bytes ?? 0), 0) || spec.sizeBytes;
@@ -565,13 +622,12 @@ export async function downloadModel(
   };
   try {
     options.onProgress?.(0);
-    if (options.signal?.aborted) throw cancelled();
     for (const f of spec.files) {
       const dest = join(stage, f.path);
       // A file only gets its final name once it has verified; check it again
       // anyway, since the folder may come from an earlier version of this code.
       if (existsSync(dest) && !(await fileMatches(dest, f.sha256))) await rm(dest, { force: true });
-      if (existsSync(dest) || (f.archive && (await membersUnpacked(stage, f.archive.members)))) {
+      if (existsSync(dest) || (f.archive && (await filesMatch(stage, f.archive.members, options.signal)))) {
         report(f.bytes ?? (await sizeOf(dest)));
       } else {
         // Named after the checksum, so bytes of a different version are never resumed.

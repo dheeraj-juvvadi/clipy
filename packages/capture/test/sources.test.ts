@@ -6,11 +6,15 @@ import type { Runner, RunResult } from "../src/proc.js";
 import { FAKE_FFMPEG } from "./fakeTools.js";
 import {
   avfoundationScreens,
+  defaultSinkMonitor,
+  decodeXpropString,
   listMicrophones,
   listSources,
+  listSystemAudioSources,
   parseAvfoundationDevices,
   parseClientList,
   parseDshowAudioDevices,
+  parsePactlMonitors,
   parsePactlSources,
   parseProbedScreenSize,
   parseScreensLine,
@@ -19,7 +23,9 @@ import {
   parseWindowProps,
   parseXdpyinfoSize,
   parseXrandrMonitors,
+  pickAvfoundationMicrophone,
   primaryFirst,
+  deviceIndexFor,
 } from "../src/sources.js";
 
 const XRANDR = `Monitors: 2
@@ -54,11 +60,31 @@ const DSHOW_LEGACY = `[dshow @ 000001] DirectShow video devices (some may be bot
 [dshow @ 000001]     Alternative name "@device_cm_y"
 `;
 
+/** Screen.AllScreens as the PowerShell helper prints it: the main display is not listed first. */
+const WINDOWS_SCREENS =
+  'S [{"name":"\\\\\\\\.\\\\DISPLAY2","x":-1920,"y":0,"width":1920,"height":1080,"primary":false},' +
+  '{"name":"\\\\\\\\.\\\\DISPLAY1","x":0,"y":0,"width":2560,"height":1440,"primary":true},' +
+  '{"name":"\\\\\\\\.\\\\DISPLAY3","x":2560,"y":0,"width":1920,"height":1080,"primary":false}]';
+
 describe("Linux parsers", () => {
   it("reads monitors and the primary flag from xrandr", () => {
     expect(parseXrandrMonitors(XRANDR)).toEqual([
       { name: "eDP-1", primary: false, x: 0, y: 0, width: 1920, height: 1080 },
       { name: "HDMI-1", primary: true, x: 1920, y: 0, width: 2560, height: 1440 },
+    ]);
+  });
+
+  it("reads monitors positioned left of or above the primary display", () => {
+    expect(
+      parseXrandrMonitors(`Monitors: 3
+ 0: +*eDP-1 1920/344x1080/194+0+0 eDP-1
+ 1: +HDMI-1 1920/520x1080/320-1920+0 HDMI-1
+ 2: +DP-1 1920/520x1080/320+0-1080 DP-1
+`),
+    ).toEqual([
+      { name: "eDP-1", primary: true, x: 0, y: 0, width: 1920, height: 1080 },
+      { name: "HDMI-1", primary: false, x: -1920, y: 0, width: 1920, height: 1080 },
+      { name: "DP-1", primary: false, x: 0, y: -1080, width: 1920, height: 1080 },
     ]);
   });
 
@@ -81,6 +107,42 @@ describe("Linux parsers", () => {
     );
     expect(g).toEqual({ x: 10, y: -4, width: 800, height: 600, viewable: true });
     expect(parseWindowProps('_NET_WM_NAME(UTF8_STRING) = "say \\"hi\\""\nWM_CLASS(STRING) = "xterm", "XTerm"')).toEqual({ title: 'say "hi"', app: "XTerm" });
+    expect(parseWindowProps('_NET_WM_NAME(UTF8_STRING) = ""\nWM_NAME(STRING) = "Real Title"\nWM_CLASS(STRING) = "xterm", "XTerm"')).toEqual({ title: "Real Title", app: "XTerm" });
+    expect(parseWindowProps('_NET_WM_NAME(UTF8_STRING) = "C:\\\\Users"\nWM_CLASS(STRING) = "wine", "Wine"')).toEqual({ title: "C:\\Users", app: "Wine" });
+  });
+
+  // Output of xprop 1.2.6 for the same window title, run with LANG unset and
+  // with LC_ALL=C.UTF-8. Without a UTF-8 locale xprop writes every byte of a
+  // non-ASCII character as an octal escape.
+  const TITLE = 'C:\\Users\\gengar café "notes" नमस्ते';
+  const XPROP_C_LOCALE = String.raw`_NET_WM_NAME(UTF8_STRING) = "C:\\Users\\gengar caf\303\251 \"notes\" \340\244\250\340\244\256\340\244\270\340\245\215\340\244\244\340\245\207"
+WM_CLASS(STRING) = "gedit", "Gedit"`;
+  const XPROP_UTF8_LOCALE = String.raw`_NET_WM_NAME(UTF8_STRING) = "C:\\Users\\gengar café \"notes\" नमस्ते"
+WM_CLASS(STRING) = "gedit", "Gedit"`;
+
+  it("reads a non-ASCII window title the same with or without a UTF-8 locale", () => {
+    expect(parseWindowProps(XPROP_C_LOCALE)).toEqual({ title: TITLE, app: "Gedit" });
+    expect(parseWindowProps(XPROP_UTF8_LOCALE)).toEqual({ title: TITLE, app: "Gedit" });
+  });
+
+  it("decodes every escape xprop writes inside a quoted string", () => {
+    expect(decodeXpropString(String.raw`a\tb\nc\\d\001e`)).toBe("a\tb\nc\\d\u0001e");
+    expect(decodeXpropString(String.raw`say \"hi\"`)).toBe('say "hi"');
+    // A STRING property is Latin-1: one octal byte that is not valid UTF-8.
+    expect(decodeXpropString(String.raw`caf\351`)).toBe("café");
+    // Characters outside the BMP survive both ways.
+    expect(decodeXpropString(String.raw`deploy \360\237\232\200`)).toBe("deploy 🚀");
+    expect(decodeXpropString("deploy 🚀")).toBe("deploy 🚀");
+    // Not an escape xprop writes: kept as the character after the backslash.
+    expect(decodeXpropString(String.raw`\q`)).toBe("q");
+    expect(decodeXpropString("")).toBe("");
+  });
+
+  it("decodes the app name from WM_CLASS too", () => {
+    expect(parseWindowProps(String.raw`WM_CLASS(STRING) = "libreoffice", "LibreOffice Calc \342\200\224 Rapport"`)).toEqual({
+      title: "",
+      app: "LibreOffice Calc — Rapport",
+    });
   });
 });
 
@@ -102,6 +164,40 @@ describe("macOS parsers", () => {
   });
 });
 
+describe("pickAvfoundationMicrophone", () => {
+  const audio = [
+    { index: 0, name: "iPhone 15 Microphone" },
+    { index: 1, name: "MacBook Pro Microphone" },
+  ];
+
+  it("selects a numeric microphone by index, not by a name that contains the number (#485)", () => {
+    expect(pickAvfoundationMicrophone("1", audio)).toBe("1");
+    expect(pickAvfoundationMicrophone("0", audio)).toBe("0");
+  });
+
+  it("prefers an exact name over an index", () => {
+    expect(pickAvfoundationMicrophone("1", [{ index: 0, name: "1" }, { index: 1, name: "Other" }])).toBe("0");
+  });
+
+  it("matches a name exactly, ignoring case, then as part of a name", () => {
+    expect(pickAvfoundationMicrophone("macbook pro microphone", audio)).toBe("1");
+    expect(pickAvfoundationMicrophone("iPhone", audio)).toBe("0");
+  });
+
+  it("falls back to part of a name for a number that is not a listed index", () => {
+    expect(pickAvfoundationMicrophone("15", audio)).toBe("0");
+  });
+
+  it("passes an unlisted number through and rejects an unknown name", () => {
+    expect(pickAvfoundationMicrophone("7", audio)).toBe("7");
+    expect(pickAvfoundationMicrophone("2", undefined)).toBe("2");
+    expect(() => pickAvfoundationMicrophone("Studio", audio)).toThrow(
+      'no microphone named "Studio" (available: "iPhone 15 Microphone", "MacBook Pro Microphone")',
+    );
+    expect(() => pickAvfoundationMicrophone("Studio", undefined)).toThrow("(available: none listed)");
+  });
+});
+
 describe("Windows parsers", () => {
   it("reads dshow audio devices in the current format, skipping alternative names", () => {
     expect(parseDshowAudioDevices(DSHOW_NEW)).toEqual(["Microphone Array (Realtek(R) Audio)", "Headset (Jabra Evolve2 65)"]);
@@ -109,6 +205,29 @@ describe("Windows parsers", () => {
 
   it("reads dshow audio devices in the older sectioned format", () => {
     expect(parseDshowAudioDevices(DSHOW_LEGACY)).toEqual(["Microphone (USB Audio)"]);
+  });
+
+  it("does not treat words in a device name as DirectShow headers or aliases", () => {
+    const modern = [
+      '[dshow @ 1] "Backup mic (alternative name)" (audio)',
+      '[dshow @ 1]   Alternative name "@device_cm_1"',
+      '[dshow @ 1] "Mic [1] Alternative name" (audio)',
+      '[dshow @ 1]   Alternative name "@device_cm_2"',
+    ].join("\r\n");
+    expect(parseDshowAudioDevices(modern)).toEqual([
+      "Backup mic (alternative name)",
+      "Mic [1] Alternative name",
+    ]);
+
+    const legacy = [
+      "[dshow @ 1] DirectShow video devices",
+      '[dshow @ 1]  "DirectShow audio devices"',
+      '[dshow @ 1]  "Integrated Camera"',
+      "[dshow @ 1] DirectShow audio devices",
+      '[dshow @ 1]  "Backup mic (alternative name)"',
+      '[dshow @ 1]     Alternative name "@device_cm_3"',
+    ].join("\r\n");
+    expect(parseDshowAudioDevices(legacy)).toEqual(["Backup mic (alternative name)"]);
   });
   
   it("lists multi-type dshow devices offering audio alongside video, with CRLF output", () => {
@@ -141,9 +260,36 @@ describe("Windows parsers", () => {
       ["\\\\.\\DISPLAY2", -1920],
     ]);
     expect(parseScreensLine('S {"name":"","x":0,"y":0,"width":1366,"height":768,"primary":true}')).toEqual([
-      { name: "Display 1", primary: true, x: 0, y: 0, width: 1366, height: 768 },
+      { name: "Display 1", primary: true, x: 0, y: 0, width: 1366, height: 768, deviceIndex: 0 },
     ]);
     expect(parseScreensLine("S not json")).toEqual([]);
+  });
+
+  it("keeps the order Windows listed the screens in, so a reorder can be undone", () => {
+    expect(parseScreensLine(WINDOWS_SCREENS).map((s) => [s.name, s.deviceIndex, s.primary])).toEqual([
+      ["\\\\.\\DISPLAY2", 0, false],
+      ["\\\\.\\DISPLAY1", 1, true],
+      ["\\\\.\\DISPLAY3", 2, false],
+    ]);
+  });
+});
+
+describe("deviceIndexFor", () => {
+  // Windows does not promise the main display is enumerated first, which is
+  // the whole reason primaryFirst exists: here the main one is DXGI output 1.
+  const screens = primaryFirst(parseScreensLine(WINDOWS_SCREENS));
+
+  it("maps a display:N position back to the output number Windows gave it", () => {
+    expect(screens.map((s) => s.name)).toEqual(["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3"]);
+    // display:0 is the main display, which ddagrab knows as output_idx=1.
+    expect(deviceIndexFor(screens, 0)).toBe(1);
+    expect(deviceIndexFor(screens, 1)).toBe(0);
+    expect(deviceIndexFor(screens, 2)).toBe(2);
+  });
+
+  it("is the position itself when the screens carry no enumeration index", () => {
+    expect(deviceIndexFor([{ name: "only", x: 0, y: 0, width: 800, height: 600, primary: true }], 0)).toBe(0);
+    expect(deviceIndexFor([], 3)).toBe(3);
   });
 });
 
@@ -310,5 +456,57 @@ describe("listMicrophones", () => {
     const noFfmpeg = { PATH: "" };
     expect(await listMicrophones("darwin", { env: noFfmpeg, run: fakeRunner({}) })).toEqual([]);
     expect(await listMicrophones("win32", { env: noFfmpeg, run: fakeRunner({}) })).toEqual([]);
+  });
+});
+
+const PACTL_MONITOR_SOURCES = [
+  "0\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED",
+  "1\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING",
+  "2\tbluez_output.00_11_22_33_44_55.1.monitor\tPipeWire\ts16le 2ch 44100Hz\tIDLE",
+  "",
+].join("\n");
+
+describe("Linux system audio (pactl)", () => {
+  it("parses .monitor sources from pactl list short sources", () => {
+    expect(parsePactlMonitors(PACTL_MONITOR_SOURCES)).toEqual([
+      "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+      "bluez_output.00_11_22_33_44_55.1.monitor",
+    ]);
+    expect(parsePactlMonitors("")).toEqual([]);
+  });
+
+  it("resolves defaultSinkMonitor via pactl get-default-sink", async () => {
+    const mon = await defaultSinkMonitor(fakeRunner({ "get-default-sink": { stdout: "alsa_output.pci-0000_00_1f.3.analog-stereo\n" } }));
+    expect(mon).toBe("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor");
+  });
+
+  it("falls back to pactl info when get-default-sink fails", async () => {
+    const mon = await defaultSinkMonitor(
+      fakeRunner({
+        "get-default-sink": { status: 1, stderr: "No valid command specified." },
+        "pactl info": { stdout: "Server Name: pulseaudio\nDefault Sink: bluez_sink.AA_BB\nDefault Source: mic\n" },
+      }),
+    );
+    expect(mon).toBe("bluez_sink.AA_BB.monitor");
+  });
+
+  it("returns null from defaultSinkMonitor when pactl is missing or output is empty", async () => {
+    expect(await defaultSinkMonitor(fakeRunner({}))).toBeNull();
+    expect(
+      await defaultSinkMonitor(
+        fakeRunner({
+          "get-default-sink": { stdout: "   \n" },
+          "pactl info": { stdout: "Server Name: pulseaudio\nDefault Sink:   \n" },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("lists monitor sources with listSystemAudioSources", async () => {
+    expect(await listSystemAudioSources(fakeRunner({ "list short sources": { stdout: PACTL_MONITOR_SOURCES } }))).toEqual([
+      "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+      "bluez_output.00_11_22_33_44_55.1.monitor",
+    ]);
+    expect(await listSystemAudioSources(fakeRunner({}))).toEqual([]);
   });
 });

@@ -13,6 +13,9 @@ use clipy_local_moments::PlannerError;
 /// File name of the record, in the recording's folder.
 pub const FILE: &str = "disclosure.json";
 
+/// Fixed introduction before the per-recording statement in the AREC.
+pub const BOUNDARY_INTRO: &str = "Resolve relative paths against this document's directory. Inspect referenced local JPEGs directly. Moments combine deterministic interaction evidence (Flare highlights, pen drawings, clicks, pointer rests) with transcript-grounded picks; reasons use text and interactions only, not visual analysis.";
+
 /// AREC status when every local step finished but moment selection did not.
 /// In the local edition the rules always answer, so this is only reached
 /// when something unexpected failed.
@@ -232,16 +235,37 @@ pub fn transcribing_message(device: &str, plan: &TranscriptionPlan) -> String {
 /// Rewrites the evidence-boundary statement in an AREC that is already on
 /// disk, so a reader never sees less than what was sent: an agent reading the
 /// handoff file while a request is in flight, or after the app was killed
-/// during one. `None` means the document does not carry `before`, and the
+/// during one. `None` means the generated statement could not be identified. The
 /// caller must not send until it can be corrected.
 pub fn refresh_boundary(doc: &str, before: &str, after: &str) -> Option<String> {
     if before == after {
         return Some(doc.to_string());
     }
-    if before.is_empty() || !doc.contains(before) {
+    if before.is_empty() {
         return None;
     }
-    Some(doc.replace(before, after))
+
+    const HEADING: &str = "## Evidence boundaries";
+    let mut lines = doc.split_inclusive('\n');
+    let mut offset = 0;
+    for line in lines.by_ref() {
+        offset += line.len();
+        if line.lines().next() == Some(HEADING) {
+            break;
+        }
+    }
+    let blank = lines.next()?;
+    let paragraph = lines.next()?.lines().next()?;
+    if !matches!(blank, "\n" | "\r\n")
+        || paragraph.strip_prefix(BOUNDARY_INTRO)?.strip_prefix(' ')? != before
+        || lines.any(|line| line.lines().next() == Some(HEADING))
+    {
+        return None;
+    }
+    let start = offset + blank.len() + paragraph.len() - before.len();
+    let mut updated = doc.to_owned();
+    updated.replace_range(start..start + before.len(), after);
+    Some(updated)
 }
 
 #[cfg(test)]
@@ -409,9 +433,29 @@ mod tests {
     }
 
     #[test]
+    fn refresh_preserves_recorded_copies_of_the_disclosure() {
+        let mut disclosure = Disclosure::default();
+        let before = disclosure.evidence_boundary("PC");
+        disclosure.add_text(r("Example", "provider.example"));
+        let after = disclosure.evidence_boundary("PC");
+        let render = |statement: &str| {
+            format!(
+                "# Local recording\n\n## Metadata\n\n- Description (stated by the recorder): {before}\n\n\
+                 ## Evidence boundaries\n\n{BOUNDARY_INTRO} {statement}\n\n\
+                 ## Transcript\n\n> 0–1000 ms: {before}\n\n"
+            )
+        };
+        for newline in ["\n", "\r\n"] {
+            let doc = render(&before).replace('\n', newline);
+            let expected = render(&after).replace('\n', newline);
+            assert_eq!(refresh_boundary(&doc, &before, &after), Some(expected));
+        }
+    }
+
+    #[test]
     fn refresh_boundary_replaces_the_statement_in_place() {
-        let doc = "# Local recording\n\n## Evidence boundaries\n\nIntro. OLD STATEMENT\n\n## Transcript\n";
-        let out = refresh_boundary(doc, "OLD STATEMENT", "NEW STATEMENT").unwrap();
+        let doc = format!("# Local recording\n\n## Evidence boundaries\n\n{BOUNDARY_INTRO} OLD STATEMENT\n\n## Transcript\n");
+        let out = refresh_boundary(&doc, "OLD STATEMENT", "NEW STATEMENT").unwrap();
         assert_eq!(out, doc.replace("OLD STATEMENT", "NEW STATEMENT"));
         assert!(!out.contains("OLD STATEMENT"));
     }
@@ -420,6 +464,26 @@ mod tests {
     fn refresh_boundary_refuses_a_document_without_the_old_statement() {
         assert_eq!(refresh_boundary("no statement here", "OLD", "NEW"), None);
         assert_eq!(refresh_boundary("anything", "", "NEW"), None);
+        let doc = format!("- Description (stated by the recorder): OLD\n\n## Evidence boundaries\n\n{BOUNDARY_INTRO} DIFFERENT\n\n## Transcript\n\n> 0–1000 ms: OLD\n");
+        assert_eq!(refresh_boundary(&doc, "OLD", "NEW"), None);
+    }
+
+    #[test]
+    fn refresh_boundary_refuses_an_ambiguous_heading() {
+        let section = format!("## Evidence boundaries\n\n{BOUNDARY_INTRO} OLD\n\n");
+        assert_eq!(refresh_boundary(&section.repeat(2), "OLD", "NEW"), None);
+    }
+
+    #[test]
+    fn refresh_boundary_requires_the_expected_generated_paragraph() {
+        for paragraph in [
+            "The recorder said OLD".to_string(),
+            format!("{BOUNDARY_INTRO} OLD with extra text"),
+            format!("{BOUNDARY_INTRO} DIFFERENT\n\nOLD"),
+        ] {
+            let doc = format!("## Evidence boundaries\n\n{paragraph}\n");
+            assert_eq!(refresh_boundary(&doc, "OLD", "NEW"), None);
+        }
     }
 
     #[test]

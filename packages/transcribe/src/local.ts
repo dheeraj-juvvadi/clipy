@@ -77,7 +77,21 @@ export function resolveThreads(threads?: number, available = availableParallelis
   return threads;
 }
 
-export function recognizerConfig(model: LocalModelId, dir: string, threads: number): unknown {
+// ISO 639-1 languages with a token in the pinned Whisper base model. An unknown token terminates the native worker.
+// https://github.com/k2-fsa/sherpa-onnx/blob/af2d8d81/sherpa-onnx/csrc/offline-whisper-model-config.cc
+const WHISPER_LANGUAGES = new Set(`af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu
+ha he hi hr ht hu hy id is it ja jv ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl
+ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh`.split(/\s+/));
+
+export function recognizerConfig(model: LocalModelId, dir: string, threads: number, language?: string): unknown {
+  if (model === "english-fast" && language && language !== "en") {
+    throw new Error('"english-fast" only supports English. Use "en" for "transcription.language" or select the "multilingual" model.');
+  }
+  if (model === "multilingual" && language && !WHISPER_LANGUAGES.has(language)) {
+    throw new Error('The "multilingual" Whisper model cannot transcribe the language set in "transcription.language". Choose a provider that supports it.');
+  }
+  // Whisper names its Javanese token "jw".
+  const whisperLanguage = language === "jv" ? "jw" : language ?? "";
   const p = modelFilePaths(model, dir);
   const common = { tokens: p["tokens.txt"], numThreads: threads, provider: "cpu", debug: 0 };
   return {
@@ -85,7 +99,7 @@ export function recognizerConfig(model: LocalModelId, dir: string, threads: numb
     modelConfig:
       model === "english-fast"
         ? { ...common, nemoCtc: { model: p["model.int8.onnx"] } }
-        : { ...common, whisper: { encoder: p["encoder.int8.onnx"], decoder: p["decoder.int8.onnx"], language: "", task: "transcribe" } },
+        : { ...common, whisper: { encoder: p["encoder.int8.onnx"], decoder: p["decoder.int8.onnx"], language: whisperLanguage, task: "transcribe" } },
   };
 }
 
@@ -96,7 +110,7 @@ function workerPath(): { path: string; execArgv: string[] } {
   return { path: fileURLToPath(new URL("./localWorker.ts", import.meta.url)), execArgv: ["--no-warnings"] };
 }
 
-interface PieceAnswer {
+export interface PieceAnswer {
   text: string;
   tokens: string[];
   timestamps: number[];
@@ -110,44 +124,57 @@ type WorkerMessage =
   | { type: "fatal"; message: string }
   | { type: "done" };
 
-interface Job {
+export interface Job {
   config: unknown;
   /** Absolute path of the sherpa-onnx-node entry file, or null to resolve it by name. */
   engine: string | null;
   wav: { path: string; dataOffset: number; dataBytes: number; sampleRate: number };
 }
 
+/** Starts the worker process; tests pass a stand-in. */
+export type SpawnWorker = () => ChildProcess;
+
+function forkWorker(): ChildProcess {
+  const { path, execArgv } = workerPath();
+  return fork(path, [], { execArgv, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced" });
+}
+
 /**
  * Run the pieces in one child. Resolves with the pieces it did not get to
  * when the child died mid-way (the one it was on counts as failed).
+ *
+ * Once the run settles (finished, failed or cancelled), the listeners on the
+ * signal and the child are removed, so nothing stays attached across
+ * cancel-and-retry cycles and a message the child sent just before it was
+ * killed is not reported after the run was cancelled.
+ *
+ * @internal Exported for tests.
  */
-function runChild(
+export function runChild(
   job: Job,
   pieces: ChunkPlan[],
   signal: AbortSignal | undefined,
   onAnswer: (index: number, answer: PieceAnswer | null) => void,
+  spawn: SpawnWorker = forkWorker,
 ): Promise<{ remaining: ChunkPlan[] }> {
   return new Promise((resolve, reject) => {
-    const { path, execArgv } = workerPath();
-    const child: ChildProcess = fork(path, [], { execArgv, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced" });
+    const cancelled = () => {
+      const err = new Error("Transcription was cancelled");
+      err.name = "AbortError";
+      return err;
+    };
+    // The signal can fire between two runs, after the previous child's abort
+    // listener was removed; an "abort" event never fires again, so check first.
+    if (signal?.aborted) return reject(cancelled());
+
+    const child = spawn();
     const answered = new Set<number>();
     let current: number | null = null;
     let fatal: string | null = null;
     let settled = false;
-    const finish = (fn: () => void) => {
+
+    const onMessage = (m: WorkerMessage) => {
       if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      fn();
-    };
-    const onAbort = () => {
-      child.kill("SIGKILL");
-      const err = new Error("Transcription was cancelled");
-      err.name = "AbortError";
-      finish(() => reject(err));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.on("message", (m: WorkerMessage) => {
       if (m.type === "started") current = m.index;
       else if (m.type === "result") {
         answered.add(m.index);
@@ -158,16 +185,40 @@ function runChild(
         current = null;
         onAnswer(m.index, null);
       } else if (m.type === "fatal") fatal = m.message;
-    });
-    child.on("error", (err) => finish(() => reject(new Error(`the local speech engine could not start: ${err.message}`))));
-    child.on("exit", () => {
+    };
+    const onError = (err: Error) => finish(() => reject(new Error(`the local speech engine could not start: ${err.message}`)));
+    const onExit = () => {
+      if (settled) return;
       if (fatal) return finish(() => reject(new Error(`Local transcription failed: ${fatal}`)));
       if (current !== null && !answered.has(current)) {
         answered.add(current);
         onAnswer(current, null);
       }
       finish(() => resolve({ remaining: pieces.filter((p) => !answered.has(p.index)) }));
-    });
+    };
+    const onAbort = () => {
+      child.kill("SIGKILL");
+      finish(() => reject(cancelled()));
+    };
+    // After the run settles, a late "error" (a failed kill or send to a dead
+    // child) must still have a listener, or Node throws it as uncaught.
+    const ignoreLateError = () => {};
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      child.off("message", onMessage);
+      child.off("exit", onExit);
+      child.off("error", onError);
+      child.on("error", ignoreLateError);
+      fn();
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.on("message", onMessage);
+    child.on("error", onError);
+    child.on("exit", onExit);
     child.send({ type: "run", recognizerConfig: job.config, engine: job.engine, wav: job.wav, pieces: pieces.map((p) => ({ index: p.index, startSec: p.extractStartSec, durSec: p.extractDurSec })) });
   });
 }
@@ -189,9 +240,11 @@ export async function transcribeLocal(
   modelDir?: string,
   speechEngine?: string,
   threads?: number,
+  spokenLanguage?: string,
 ): Promise<EngineOutput> {
   const numThreads = resolveThreads(threads);
   const status = modelStatus(model, modelDir);
+  const config = recognizerConfig(model, status.dir, numThreads, spokenLanguage);
   if (!status.installed) throw new ModelNotInstalledError(model);
   const engine = resolveEngine(speechEngine);
   if (engine === false) {
@@ -211,10 +264,14 @@ export async function transcribeLocal(
   // Parakeet loses speech in a piece that is mostly dead silence (it normalises
   // over the whole piece), so each piece is trimmed to its speech first.
   const quiet = input.noSpeech ? await input.noSpeech() : [];
-  const withSpeech = plan.filter((p) => !noSpeech.has(p.index)).map((p) => trimPieceToSpeech(p, quiet));
+  throwIfAborted(input.signal);
+  const withSpeech = plan.filter((p) => !noSpeech.has(p.index));
+  // Trim dead silence off the audio actually sent; a piece's owned core is
+  // unchanged, so gaps and token cores still come from the untrimmed piece.
+  const trimmed = withSpeech.map((p) => trimPieceToSpeech(p, quiet));
 
   const job: Job = {
-    config: recognizerConfig(model, status.dir, numThreads),
+    config,
     engine,
     wav: { path: input.wavPath, dataOffset: input.info.dataOffset, dataBytes: input.info.dataBytes, sampleRate: input.info.sampleRate },
   };
@@ -225,10 +282,11 @@ export async function transcribeLocal(
     input.onProgress?.((answers.size + skipped) / Math.max(1, plan.length));
   };
 
-  let queue = withSpeech;
+  let queue = trimmed;
   let restarts = 0;
   while (queue.length > 0) {
     const { remaining } = await runChild(job, queue, input.signal, onAnswer);
+    throwIfAborted(input.signal);
     if (remaining.length === queue.length) restarts++;
     if (restarts > 2) {
       for (const p of remaining) answers.set(p.index, null);
@@ -244,38 +302,45 @@ export async function transcribeLocal(
   const gaps: TranscriptGap[] = plan.filter((p) => noSpeech.has(p.index)).map((p) => pieceGap(p, NO_SPEECH_GAP_REASON));
   const langs = new Map<string, number>();
   let succeeded = 0;
-  for (const p of withSpeech) {
-    const a = answers.get(p.index);
+  for (let k = 0; k < withSpeech.length; k++) {
+    const owned = withSpeech[k]; // the core this piece owns, for the gap
+    const audio = trimmed[k]; // the trimmed audio actually sent, for token offsets
+    const a = answers.get(owned.index);
     if (!a) {
-      gaps.push(pieceGap(p, "the local model could not transcribe this part"));
+      gaps.push(pieceGap(owned, "the local model could not transcribe this part"));
       continue;
     }
     succeeded++;
     if (a.lang) langs.set(a.lang, (langs.get(a.lang) ?? 0) + 1);
     if (a.tokens.length > 0 && a.timestamps.length === a.tokens.length) {
-      timed.push(...tokensInCore(p, a.tokens, a.timestamps));
+      timed.push(...tokensInCore(audio, a.tokens, a.timestamps));
     } else {
       // Whisper gives no token times: one segment over the speech in the piece.
       const text = a.text.trim();
-      const span = trimToSpeech(silences, p.extractStartSec, p.extractStartSec + p.extractDurSec);
+      const span = trimToSpeech(silences, audio.extractStartSec, audio.extractStartSec + audio.extractDurSec);
       if (text) wholePieces.push({ start: span.startSec, end: span.endSec, text });
     }
   }
   timed.sort((x, y) => x.t - y.t);
-  const segments = toTimeline([
-    ...groupTokensIntoSegments(
-      timed.map((x) => x.token),
-      timed.map((x) => x.t),
-    ),
-    ...wholePieces,
-  ]);
+  // A segment ends a short tail after its last token's start, which runs past
+  // the audio when speech goes on to the end, so it is cut at the end.
+  const segments = toTimeline(
+    [
+      ...groupTokensIntoSegments(
+        timed.map((x) => x.token),
+        timed.map((x) => x.t),
+      ),
+      ...wholePieces,
+    ],
+    total,
+  );
   if (withSpeech.length > 0 && succeeded === 0) {
     throw new Error("Local transcription failed on every part of this recording.");
   }
   gaps.sort((a, b) => a.startMs - b.startMs);
   input.onProgress?.(1);
 
-  let language: string | undefined = model === "english-fast" ? "en" : undefined;
-  if (model === "multilingual" && langs.size > 0) language = [...langs.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  let language = spokenLanguage ?? (model === "english-fast" ? "en" : undefined);
+  if (!language && langs.size > 0) language = [...langs.entries()].sort((a, b) => b[1] - a[1])[0][0];
   return { segments, engine: `local:${model}`, language, gaps };
 }

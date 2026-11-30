@@ -482,6 +482,9 @@ mod tests {
             "client_version",
             "os",
             "os_version",
+            // Only Windows events identify the installer used for this copy.
+            #[cfg(target_os = "windows")]
+            "installer",
             "recordingId",
             "stage",
             "reason_code",
