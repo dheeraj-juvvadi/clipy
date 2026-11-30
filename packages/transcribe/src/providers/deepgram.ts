@@ -1,9 +1,10 @@
 /** Deepgram pre-recorded `/v1/listen`, with utterances for segment boundaries. */
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
+import type { HostedProviderConfig } from "../types.js";
 import { joinUrl, ProviderError, requestJson } from "./http.js";
-import { groupWordsIntoSegments, toTimeline, type RelativeSegment } from "../chunking.js";
-import { speakerField, uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
+import { groupWordsForLanguage, toTimeline, type RelativeSegment } from "../chunking.js";
+import { languageCode, speakerField, uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
 
 export const DEEPGRAM_BASE_URL = "https://api.deepgram.com";
 export const DEEPGRAM_DEFAULT_MODEL = "nova-3";
@@ -32,7 +33,7 @@ const Answer = z.object({
 
 export async function transcribeDeepgram(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string; diarize?: boolean },
+  config: HostedProviderConfig & { diarize?: boolean },
 ): Promise<EngineOutput> {
   const provider = "deepgram";
   const model = config.model || DEEPGRAM_DEFAULT_MODEL;
@@ -41,8 +42,9 @@ export async function transcribeDeepgram(
     smart_format: "true",
     punctuate: "true",
     utterances: "true",
-    detect_language: "true",
   });
+  if (config.language) params.set("language", config.language);
+  else params.set("detect_language", "true");
   if (config.diarize) params.set("diarize", "true");
   const url = `${joinUrl(config.baseUrl || DEEPGRAM_BASE_URL, "v1/listen")}?${params}`;
   const audio = await readFile(input.wavPath);
@@ -62,15 +64,25 @@ export async function transcribeDeepgram(
   if (utterances && utterances.length > 0) {
     segments = utterances.map((u) => ({ start: u.start, end: u.end, text: u.transcript, ...speakerField(u.speaker, config.diarize) }));
   } else {
-    const words = channel?.alternatives?.[0]?.words ?? [];
-    segments = groupWordsIntoSegments(
-      words.map((w) => ({ start: w.start, end: w.end, text: w.punctuated_word ?? w.word, ...speakerField(w.speaker, config.diarize) })),
+    const alternative = channel?.alternatives?.[0];
+    const words = (alternative?.words ?? []).map((w) => ({
+      start: w.start,
+      end: w.end,
+      text: w.punctuated_word ?? w.word,
+      ...speakerField(w.speaker, config.diarize),
+    }));
+    // Some Nova results put a space between every Japanese token even in the full transcript.
+    const transcript = alternative?.transcript?.trim();
+    segments = groupWordsForLanguage(
+      words,
+      channel?.detected_language,
+      transcript && transcript !== words.map((w) => w.text).join(" ") ? transcript : undefined,
     );
   }
   input.onProgress?.(1);
   return {
     segments: toTimeline(segments, input.info.durationSec),
-    language: channel?.detected_language,
+    language: config.language ?? languageCode(channel?.detected_language),
     engine: `deepgram:${model}`,
     gaps: [],
   };

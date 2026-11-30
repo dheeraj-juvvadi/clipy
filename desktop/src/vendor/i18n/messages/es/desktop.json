@@ -4,6 +4,7 @@
       "openClipy": "Abrir Clipy",
       "quit": "Salir de Clipy",
       "whatsNew": "Novedades…",
+      "settings": "Configuración…",
       "showPointer": "Mostrar puntero ({shortcut})",
       "signIn": "Iniciar sesión en Clipy…",
       "startRecording": "Empezar a grabar",
@@ -41,16 +42,29 @@
       "recoveryMany": "{count} grabaciones sin terminar siguen guardadas en este equipo. Abre Clipy para subirlas o descartarlas.",
       "clipboardCopiedOnly": "Copiado. Clipy no pudo pegarlo por ti, así que presiona {key}.",
       "linkCopied": "Enlace del video listo y copiado al portapapeles.",
-      "linkReady": "El enlace de tu video está listo."
+      "linkReady": "El enlace de tu video está listo.",
+      "talkTitle": "Habla con tu agente",
+      "talkStartFailed": "Clipy no pudo empezar a grabar: {reason}",
+      "talkStopFailed": "Clipy no pudo terminar esta grabación. Se guarda en Grabaciones locales.",
+      "talkNoWords": "No se oyó ninguna voz, así que no se pegó nada. La grabación se guarda en Grabaciones locales.",
+      "talkCopiedOnly": "Copiado. Pulsa ⌘V para pegar. Activa Clipy en Ajustes del Sistema, Privacidad y seguridad, Accesibilidad para pegar automáticamente.",
+      "dictateNoWords": "No se oyó ninguna voz, así que no se pegó nada.",
+      "dictateStartFailed": "Clipy no pudo empezar a dictar: {reason}",
+      "dictateFailed": "Clipy no pudo convertir este dictado en texto, así que no se pegó nada.",
+      "dictateInterrupted": "El dictado se detuvo porque empezó una grabación. No se pegó nada.",
+      "dictateNeedsModelWindows": "Dictar convierte tus palabras en texto en este PC. Descarga el modelo de transcripción en Ajustes de Clipy, Transcripción y vuelve a mantener pulsada la tecla.",
+      "talkCopiedOnlyWindows": "Copiado. Pulsa Ctrl+V para pegar."
     },
     "windowTitles": {
       "whatsNew": "Novedades de Clipy",
+      "settings": "Configuración de Clipy",
       "selectWindow": "Selecciona una ventana",
       "clipboard": "Historial del portapapeles",
       "annotate": "Anotar captura de pantalla",
       "welcome": "Te damos la bienvenida a Clipy",
       "notes": "Notas",
-      "localRecording": "Grabación de Clipy"
+      "localRecording": "Grabación de Clipy",
+      "dictation": "Dictado de Clipy"
     },
     "agentConsent": {
       "title": "Clipy: ¿permitir que agentes de IA graben?",
@@ -81,11 +95,22 @@
       "windowOffscreen": "Esa ventana ya no está en pantalla. Muévela a la vista e inténtalo otra vez.",
       "micStartFailedWindows": "Clipy no pudo iniciar tu micrófono, así que esta grabación no tiene audio del micrófono. Abre Configuración > Privacidad y seguridad > Micrófono y permite que las apps de escritorio lo usen, o elige otro micrófono.",
       "micSilentWindows": "No se detecta sonido del micrófono. Comprueba que el micrófono no esté silenciado y que tenga permiso en Configuración > Privacidad y seguridad > Micrófono, o elige otra entrada.",
-      "micStoppedWindows": "No se detecta sonido del micrófono. Tu micrófono dejó de enviar audio. Comprueba que esté conectado o elige otra entrada."
+      "micStoppedWindows": "No se detecta sonido del micrófono. Tu micrófono dejó de enviar audio. Comprueba que esté conectado o elige otra entrada.",
+      "talkKeyUnsupported": "Usa una sola tecla: Opción, Opción derecha, Control, Fn, Mayúsculas derecha o F1 a F20. Las letras se escribirían mientras las mantienes, y Comando impediría que Control resalte.",
+      "dictationMicUnavailable": "No se pudo abrir el micrófono. Revisa el micrófono elegido en los ajustes de grabación de Clipy y el acceso al Micrófono en Ajustes del Sistema, Privacidad y seguridad.",
+      "talkKeyInUse": "Esa tecla ya la usa el otro tipo de grabación (Opción incluye Opción derecha). Elige otra tecla o quítala allí primero.",
+      "dictationMicUnavailableWindows": "No se pudo abrir el micrófono. Revisa el micrófono elegido en los ajustes de grabación de Clipy y que el acceso al micrófono esté activado en Configuración de Windows, Privacidad y seguridad, Micrófono.",
+      "talkKeyUnsupportedWindows": "Usa una sola tecla: Ctrl, Ctrl derecha, Mayús derecha o F1 a F20. Las letras se escribirían mientras las mantienes, Alt abre el menú de la app al soltarla y la tecla de Windows es para atajos de Windows como Win+H."
     }
   },
   "app": {
     "loading": "Cargando Clipy…",
+    "localEditionMismatch": {
+      "title": "Esta compilación de Clipy Local no coincide",
+      "body": "La ventana se compiló para Clipy Local, pero la aplicación que la ejecuta es {binary}. Vuelve a compilar con pnpm tauri:build (o pnpm tauri:dev) para que ambas partes sean de la misma edición.",
+      "official": "la aplicación oficial de {app}",
+      "older": "una compilación anterior de {app}"
+    },
     "firstLaunchUpdate": {
       "title": "Descargando el Clipy más reciente",
       "body": "Ya salió Clipy {version}. Lo estamos descargando para que empieces con la versión más nueva.",
@@ -121,6 +146,7 @@
     "openingSignIn": "Abriendo el inicio de sesión…",
     "signInToRecord": "Inicia sesión para grabar localmente",
     "totalOnDevice": "{size} en esta {device} · se borran a los {days} días si no las conservas",
+    "totalOnDeviceNever": "{size} en esta {device} · nunca se borran automáticamente",
     "windowsAudio": "El audio se transcribe en el servidor de Clipy y luego se borra de allí. El video se queda en esta PC.",
     "hidePrevious": "Ocultar grabaciones anteriores",
     "previous": "Grabaciones anteriores ({count})",
@@ -243,7 +269,16 @@
     "clipboardClash": "{app} también se abre con {hotkey}, así que puede quedarse con la tecla en lugar de Clipy. Desinstala {app} o elige otra tecla para Portapapeles en Atajos.",
     "shortcutsHint": "Haz clic en un campo y presiona las teclas.",
     "localInfo": "Las grabaciones locales y su contexto AREC se quedan en la carpeta de Clipy en esta {device} y se borran a los {days} días si no las conservas. Las grabaciones en la nube guardan una copia local solo hasta que termina la subida.",
+    "localEditionInfo": "Las grabaciones locales y su contexto AREC se quedan en la carpeta de Clipy en esta {device} y se borran a los {days} días si no las conservas.",
+    "localEditionInfoNever": "Las grabaciones locales y su contexto AREC se quedan en la carpeta de Clipy en esta {device} y nunca se borran automáticamente.",
+    "localInfoNever": "Las grabaciones locales y su contexto AREC se quedan en la carpeta de Clipy en esta {device} y nunca se borran automáticamente. Las grabaciones en la nube guardan una copia local solo hasta que termina la subida.",
     "localInfoWindows": "Local AI transcribe el audio en el servidor de Clipy y luego lo borra de allí; el video nunca sale de esta PC.",
+    "retention": {
+      "title": "Conservar grabaciones locales",
+      "subtitle": "Las más antiguas van a la Papelera si no las conservas.",
+      "days": "{days} días",
+      "never": "No borrar"
+    },
     "openArec": {
       "title": "Abrir el AREC cuando esté listo",
       "subtitle": "Las grabaciones locales se abren en el visor en cuanto terminan. Desactivado: no se abre ninguna ventana, pero la ruta del AREC se copia igualmente, lista para pegar en tu agente."
@@ -561,6 +596,7 @@
     "startWithCountdown": "{label} ({seconds} s)",
     "starting": "Iniciando…",
     "openSite": "Abrir clipy.online",
+    "openLocalProject": "Abrir el proyecto Clipy Local",
     "captureMode": "Modo de captura",
     "recordVideo": "Grabar video",
     "takeScreenshot": "Hacer una captura de pantalla",
@@ -585,6 +621,8 @@
       "local": "Local AI",
       "localShort": "En esta {device}",
       "localHint": "Guarda el video y el AREC en esta {device}",
+      "localEditionShort": "Guardado en esta {device}",
+      "localEditionHint": "El video, el AREC y la transcripción se guardan en esta {device}",
       "whatLocal": "Qué hace Local AI",
       "preferences": "Preferencias de grabación"
     },
@@ -642,7 +680,8 @@
     "smaller": "Texto más pequeño",
     "larger": "Texto más grande",
     "hide": "Ocultar notas",
-    "placeholder": "Puntos a tratar, enlaces, eso que siempre olvidas mencionar…"
+    "placeholder": "Puntos a tratar, enlaces, eso que siempre olvidas mencionar…",
+    "privacyFooter": "Solo tú puedes ver estas notas. Nunca aparecen en la grabación."
   },
   "webcamControls": {
     "small": "Cámara pequeña",
@@ -730,6 +769,7 @@
     "failed": "No se pudo iniciar la cámara web. Revisa Ajustes del Sistema > Privacidad > Cámara."
   },
   "areaSelect": {
+    "adjustHint": "Arrastra las esquinas para cambiar el tamaño o arrastra dentro para mover — Intro para confirmar, Esc para cancelar",
     "video": {
       "title": "Grabación de tamaño personalizado",
       "hint": "Graba exactamente el tamaño que dibujes. Esc cancela.",
@@ -907,6 +947,7 @@
       "screenshotBusy": "Ya hay una captura abierta para anotar.",
       "screenshotFailed": "La captura falló: {error}",
       "screenshotNote": "No se sube nada a menos que pulses Subir",
+      "screenshotNoteLocal": "Nada sale de este equipo",
       "annotatingOff": "Las anotaciones están desactivadas",
       "annotatingOffBody": "Las capturas van directo al portapapeles. Activa “Anotar antes de copiar” para marcarlas primero.",
       "annotatingTurnOn": "Activar anotaciones",
@@ -964,7 +1005,8 @@
       "eyebrow": "Te damos la bienvenida a Clipy",
       "title": "Grábalo una vez. Todos pueden seguirlo, incluso tus agentes.",
       "start": "Empezar",
-      "body": "Graba tu pantalla, tu cámara y tu voz, obtén un enlace en cuanto te detengas y pasa la grabación a Claude Code o Codex como contexto legible. Vamos a dejarlo todo listo."
+      "body": "Graba tu pantalla, tu cámara y tu voz, obtén un enlace en cuanto te detengas y pasa la grabación a Claude Code o Codex como contexto legible. Vamos a dejarlo todo listo.",
+      "bodyLocal": "Graba tu pantalla, tu cámara y tu voz. El video se queda en esta {device} y Clipy genera una transcripción y un AREC que pueden leer agentes de IA como Claude Code, Codex o Cursor. Vamos a configurar la aplicación."
     },
     "signIn": {
       "title": "Inicia sesión en Clipy",
@@ -1060,6 +1102,7 @@
     },
     "visuals": {
       "linkCopied": "Enlace copiado",
+      "arecSaved": "AREC guardado",
       "agentRead": "Tu agente lo leyó",
       "settings": {
         "general": "General",
@@ -1115,6 +1158,7 @@
     "filterLabel": "Mostrar",
     "clearAll": "Borrar todo",
     "clearAllTitle": "Los favoritos se conservan",
+    "clearAllConfirm": "{count, plural, one {Borrar # elemento} other {Borrar # elementos}}",
     "hint": "Se abrió con {hotkey}. Algunas apps usan esa tecla para pegar como texto sin formato. Puedes cambiarla en Configuración de Clipy → Preferencias → Atajos.",
     "dismissHint": "Cerrar consejo",
     "headings": {

@@ -22,11 +22,24 @@ static = ["sherpa-onnx-sys?/static"]
 # Link against sherpa-onnx-c-api and onnxruntime shared libraries, which must
 # ship next to the executable (Windows; see README).
 shared = ["sherpa-onnx-sys?/shared"]
+# The `whisper-small` model, run through whisper.cpp (`whisper-rs-sys`, built
+# from source with CMake and linked statically). Unlike the sherpa-onnx
+# Whisper it takes a prompt, so the user's dictionary reaches the model.
+# Independent of `local`: without it `whisper-small` returns an error saying
+# this build has no Whisper engine.
+whisper = ["dep:whisper-rs-sys"]
+# whisper.cpp on the GPU through Metal (macOS), shaders embedded in the binary.
+metal = ["whisper", "whisper-rs-sys?/metal"]
 
 [dependencies]
 # k2-fsa's own FFI crate for the sherpa-onnx C API. Pinned exactly: its build
 # script downloads the matching prebuilt native archive for this version.
 sherpa-onnx-sys = { version = "=2.0.2", default-features = false, optional = true }
+# Raw FFI for whisper.cpp 1.8.3 (MIT), vendored in the crate and built with
+# CMake; the crate itself is Unlicense. Pinned exactly so the vendored
+# whisper.cpp cannot move. Used directly (not `whisper-rs`) because the safe
+# crate has no setter for `carry_initial_prompt`, which this needs.
+whisper-rs-sys = { version = "=0.15.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "multipart", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

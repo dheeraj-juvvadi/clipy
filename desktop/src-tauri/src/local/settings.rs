@@ -259,6 +259,9 @@ mod downloads {
     pub(super) fn cancel(_model: LocalModelId) {}
 
     pub(super) async fn download(_app: AppHandle, _model: LocalModelId) -> Result<(), String> {
+        if cfg!(target_os = "linux") {
+            return Err(crate::unsupported_on_this_platform("Model download"));
+        }
         Err("This Mac transcribes on the device with Apple Speech, so there is no model to download.".into())
     }
 }

@@ -1,0 +1,78 @@
+{
+  "name": "flare-rounded-frame",
+  "description": "Fractional Control release rounds the frame to 2881 ms for both pointer lookup and capture timeline.",
+  "input": {
+    "schemaVersion": 2,
+    "durationMs": 4000,
+    "transcript": [],
+    "interactions": [
+      {
+        "kind": "move",
+        "time_ms": 0,
+        "x": 150,
+        "y": 100
+      },
+      {
+        "kind": "key_down",
+        "time_ms": 500,
+        "key_code": 59
+      },
+      {
+        "kind": "move",
+        "time_ms": 2881,
+        "x": 320,
+        "y": 160
+      },
+      {
+        "kind": "move",
+        "time_ms": 2882,
+        "x": 480,
+        "y": 220
+      },
+      {
+        "kind": "key_up",
+        "time_ms": 3000.6,
+        "key_code": 59
+      }
+    ],
+    "clickElements": [],
+    "interactionSelection": "bounded sample; full stream retained locally",
+    "capture": {
+      "x": 0,
+      "y": 0,
+      "width": 400,
+      "height": 400,
+      "output_width": 800,
+      "output_height": 800
+    },
+    "captureTimeline": [
+      {
+        "time_ms": 0,
+        "x": 0,
+        "y": 0,
+        "width": 400,
+        "height": 400
+      },
+      {
+        "time_ms": 2881,
+        "x": 200,
+        "y": 100,
+        "width": 400,
+        "height": 400
+      }
+    ]
+  },
+  "rules": {
+    "planner": "rules",
+    "moments": [
+      {
+        "timestamp_ms": 620,
+        "frame_at_ms": 2881,
+        "reason": "Highlights this spot with Flare for 2.4s (no narration at this moment)",
+        "source": "flare",
+        "x": 0.3,
+        "y": 0.15
+      }
+    ]
+  }
+}

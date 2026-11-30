@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { open, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { countAudioTracks, detectSilences, extractAudio, measureMeanVolume, probeMedia, readWavInfo, readWavSlice } from "../src/audio.js";
+import { countAudioTracks, detectSilences, extractAudio, ffmpegPath, measureMeanVolume, probeMedia, readWavInfo, readWavSlice, wavFromPcm } from "../src/audio.js";
 import { transcribe } from "../src/index.js";
 import type { AudioTrack } from "../src/types.js";
-import { ffmpeg, hasFfmpeg, tempDir } from "./helpers.js";
+import { fakeServer, ffmpeg, hasFfmpeg, json, tempDir } from "./helpers.js";
 
 const dir = tempDir();
 const video = join(dir, "clip.mp4");
@@ -55,6 +56,13 @@ describe("extractAudio", () => {
     await expect(extractAudio(video, join(dir, "x.wav"))).rejects.toThrow(/ffmpeg was not found/);
   });
 
+  it("treats a blank CLIPY_FFMPEG as unset and ignores spaces around a path", () => {
+    process.env.CLIPY_FFMPEG = " \n";
+    expect(ffmpegPath()).toBe("ffmpeg");
+    process.env.CLIPY_FFMPEG = " /opt/ffmpeg/bin/ffmpeg\n";
+    expect(ffmpegPath()).toBe("/opt/ffmpeg/bin/ffmpeg");
+  });
+
   it.runIf(hasFfmpeg)("says clearly when the file has no audio", async () => {
     await expect(extractAudio(silentVideo, join(dir, "y.wav"))).rejects.toThrow(/no audio track/);
   });
@@ -75,6 +83,34 @@ describe.skipIf(!hasFfmpeg)("probeMedia", () => {
     const titled = join(dir, "titled.mkv");
     ff(["-f", "lavfi", "-i", "color=s=64x64:r=10:d=1", "-c:v", "mpeg4", "-metadata", `title=${title}`, titled]);
     expect((await probeMedia(titled)).durationSec).toBe(1);
+  });
+});
+
+describe.skipIf(!hasFfmpeg)("audio streams written in metadata", () => {
+  // A line that looks like ffmpeg's own stream line, in a title.
+  const fake = "Stream #0:1: Audio: aac (LC), 48000 Hz, stereo";
+  const titles = [
+    ["as the whole title", fake],
+    ["after other words", `Demo - ${fake}`],
+    ["on its own line", `Demo\n  ${fake}`],
+    ["after a Unicode line separator", `Demo\u2028  ${fake}`],
+  ];
+
+  it.each(titles)("does not count a stream line written in the title of a file with no audio, %s", async (_name, title) => {
+    const titled = join(dir, "titled-silent.mkv");
+    ff(["-f", "lavfi", "-i", "color=s=64x64:r=10:d=1", "-c:v", "mpeg4", "-metadata", `title=${title}`, titled]);
+    expect(await countAudioTracks(titled)).toBe(0);
+    expect((await probeMedia(titled)).hasAudio).toBe(false);
+  });
+
+  it.each(titles)("counts one track for a file with one audio stream and a stream line in its title, %s", async (_name, title) => {
+    const titled = join(dir, "titled-tone.mkv");
+    ff(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", "-metadata", `title=${title}`, titled]);
+    expect(await countAudioTracks(titled)).toBe(1);
+    // "mix" asks for every track; counting the title as a second one used to fail with "no audio track".
+    const out = join(dir, "titled-tone.wav");
+    await extractAudio(titled, out, undefined, "mix");
+    expect((await readWavInfo(out)).durationSec).toBeGreaterThan(0.9);
   });
 });
 
@@ -117,6 +153,25 @@ describe.skipIf(!hasFfmpeg)("extractAudio with more than one audio track", () =>
     expect(await meanDb("mix", "track-mix.wav")).toBeGreaterThan(-35);
   });
 
+  it("keeps a track that starts late on the recording's timeline, mixed or alone", async () => {
+    // 3 s of silence, and a 2 s tone whose first sample is at 1 s.
+    const delayed = join(dir, "delayed-track.mkv");
+    ff([
+      "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=3",
+      "-itsoffset", "1", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+      "-map", "0:a", "-map", "1:a", "-c:a", "pcm_s16le", delayed,
+    ]);
+    for (const track of ["mix", 1] as const) {
+      const out = join(dir, `delayed-${track}.wav`);
+      await extractAudio(delayed, out, undefined, track);
+      expect((await readWavInfo(out)).durationSec).toBeCloseTo(3, 1);
+      const [first, ...rest] = await detectSilences(out);
+      expect(first.startSec).toBeCloseTo(0, 1);
+      expect(first.endSec).toBeCloseTo(1, 1);
+      expect(rest).toEqual([]);
+    }
+  });
+
   it("says clearly when the track does not exist", async () => {
     await expect(extractAudio(twoTracks, join(dir, "track-2.wav"), undefined, 2)).rejects.toThrow(
       /has 2 audio tracks, so there is no audio track 2 \(tracks are numbered from 0\)/,
@@ -133,6 +188,62 @@ describe.skipIf(!hasFfmpeg)("extractAudio with more than one audio track", () =>
   });
 });
 
+describe.skipIf(!hasFfmpeg)("MPEG-TS program audio", () => {
+  const shared = join(dir, "shared.ts");
+  beforeAll(() => {
+    ff([
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-map", "0:a", "-c:a", "mp2",
+      "-metadata:s:a:0", "language=eng", "-program", "program_num=1:st=0", "-program", "program_num=2:st=0", shared,
+    ]);
+  });
+
+  it("counts one stream shared by two programs once", async () => {
+    expect(await countAudioTracks(shared)).toBe(1);
+  });
+
+  it("mixes the shared stream into the same PCM as track zero", async () => {
+    const first = join(dir, "first.wav");
+    const mix = join(dir, "mix.wav");
+    await extractAudio(shared, first, undefined, 0);
+    await extractAudio(shared, mix, undefined, "mix");
+    const info = await readWavInfo(mix);
+    expect(info).toMatchObject({ sampleRate: 16000, channels: 1, bitsPerSample: 16 });
+    expect(info.dataBytes).toBeGreaterThan(0);
+    const pcm = readFileSync(mix).subarray(info.dataOffset, info.dataOffset + info.dataBytes);
+    expect(pcm.some(byte => byte !== 0)).toBe(true);
+    const firstInfo = await readWavInfo(first);
+    expect(pcm.equals(readFileSync(first).subarray(firstInfo.dataOffset, firstInfo.dataOffset + firstInfo.dataBytes))).toBe(true);
+  });
+
+  it("rejects a second audio ordinal when both programs use the first", async () => {
+    await expect(extractAudio(shared, join(dir, "missing.wav"), undefined, 1)).rejects.toThrow(/has 1 audio track, so there is no audio track 1/);
+  });
+
+  it("counts distinct streams with identical audio formats separately", async () => {
+    const distinct = join(dir, "distinct.mkv");
+    ff([
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-map", "0:a", "-map", "0:a", "-c:a", "mp2",
+      // Header-like text in the title is not a third stream.
+      "-metadata", "title=Stream listing\u2028  Stream #0:2: Audio: mp2", distinct,
+    ]);
+    expect(await countAudioTracks(distinct)).toBe(2);
+  });
+
+  it("transcribes the shared stream when mixing is requested", async () => {
+    const server = await fakeServer((_req, res) => json(res, {
+      results: { utterances: [{ start: 0, end: 0.5, transcript: "Shared track." }] },
+    }));
+    try {
+      const result = await transcribe(shared, { kind: "deepgram", apiKey: "test", baseUrl: server.url }, { audioTrack: "mix" });
+      expect(server.requests).toHaveLength(1);
+      expect(result.segments).toEqual([{ startMs: 0, endMs: 500, text: "Shared track." }]);
+      expect(result.gaps).not.toContainEqual(expect.objectContaining({ reason: "no audio track" }));
+    } finally {
+      await server.close();
+    }
+  });
+});
+
 describe("detectSilences", () => {
   it.runIf(hasFfmpeg)("finds the silent stretch", async () => {
     const wav = join(dir, "gappy.wav");
@@ -142,6 +253,56 @@ describe("detectSilences", () => {
     const mid = spans.find((s) => s.startSec > 1.5 && s.endSec < 4.5);
     expect(mid).toBeDefined();
     expect(mid!.endSec - mid!.startSec).toBeGreaterThan(1.5);
+  });
+});
+
+describe("readWavSlice", () => {
+  const path = join(dir, "slice.wav");
+  const pcm = Buffer.from(Array.from({ length: 32_000 }, (_, i) => (i % 251) + 1));
+
+  beforeAll(async () => {
+    await writeFile(path, wavFromPcm(pcm));
+  });
+
+  async function withShortReads<T>(max: number, read: () => Promise<T>): Promise<T> {
+    const handle = await open(path, "r");
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const originalRead = prototype.read;
+    prototype.read = function (
+      this: typeof handle,
+      buffer: Buffer,
+      offset: number,
+      length: number,
+      position: number,
+    ) {
+      return originalRead.call(this, buffer, offset, Math.min(length, max), position);
+    };
+    try {
+      return await read();
+    } finally {
+      prototype.read = originalRead;
+    }
+  }
+
+  it("fills a full slice across short reads", async () => {
+    const info = await readWavInfo(path);
+    const slice = await withShortReads(257, () => readWavSlice(path, info, 0, 1));
+    expect(slice.subarray(44)).toEqual(pcm);
+  });
+
+  it("fills a slice from a non-zero start across short reads", async () => {
+    const info = await readWavInfo(path);
+    const slice = await withShortReads(257, () => readWavSlice(path, info, 0.25, 0.5));
+    expect(slice.subarray(44)).toEqual(pcm.subarray(8_000, 24_000));
+  });
+
+  it("rejects a truncated audio slice", async () => {
+    const short = join(dir, "slice-truncated.wav");
+    await writeFile(short, wavFromPcm(pcm));
+    const info = await readWavInfo(short);
+    await truncate(short, 44 + 16_000);
+    await expect(readWavSlice(short, info, 0, 1)).rejects.toThrow(/unexpected end of audio/);
   });
 });
 
@@ -209,6 +370,27 @@ describe.skipIf(!hasFfmpeg)("an input ffmpeg cannot read", () => {
       copyFileSync(video, locked);
       chmodSync(locked, 0o000);
       await expect(transcribe(locked, config)).rejects.toThrow(`${locked} cannot be opened: permission denied`);
+    });
+  });
+
+  // Choosing a track reads the track list first, which used to give only "ffmpeg could not read".
+  describe.each([0, "mix"] as const)("with audioTrack %s", (track) => {
+    const config = { kind: "openai-compatible", baseUrl: "http://127.0.0.1:9", apiKey: "k", model: "m" } as const;
+
+    it("says when the file does not exist", async () => {
+      const missing = join(dir, "missing.mp4");
+      await expect(transcribe(missing, config, { audioTrack: track })).rejects.toThrow(`${missing} does not exist`);
+    });
+
+    it("says when the file is not a video or audio file", async () => {
+      const text = join(dir, "notes.txt");
+      writeFileSync(text, "just some text\n");
+      await expect(transcribe(text, config, { audioTrack: track })).rejects.toThrow(`${text} is not a video or audio file`);
+    });
+
+    it("says when the path is a folder", async () => {
+      const folder = tempDir();
+      await expect(transcribe(folder, config, { audioTrack: track })).rejects.toThrow(`${folder} is a folder`);
     });
   });
 });

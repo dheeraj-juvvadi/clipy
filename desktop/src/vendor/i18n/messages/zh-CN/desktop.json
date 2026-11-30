@@ -4,6 +4,7 @@
       "openClipy": "打开 Clipy",
       "quit": "退出 Clipy",
       "whatsNew": "新功能…",
+      "settings": "设置…",
       "showPointer": "显示指针（{shortcut}）",
       "signIn": "登录 Clipy…",
       "startRecording": "开始录制",
@@ -41,16 +42,29 @@
       "recoveryMany": "这台电脑上仍保存着 {count} 段未完成的录制。打开 Clipy 即可上传或丢弃。",
       "clipboardCopiedOnly": "已复制。Clipy 无法替你粘贴，请按 {key}。",
       "linkCopied": "视频链接已生成并复制到剪贴板。",
-      "linkReady": "你的视频链接已生成。"
+      "linkReady": "你的视频链接已生成。",
+      "talkTitle": "和你的智能体对话",
+      "talkStartFailed": "Clipy 无法开始录制：{reason}",
+      "talkStopFailed": "Clipy 无法完成这段录制。它保存在本地录制中。",
+      "talkNoWords": "没有听到说话，所以没有粘贴任何内容。录制保存在本地录制中。",
+      "talkCopiedOnly": "已复制。按 ⌘V 粘贴。在系统设置的隐私与安全性、辅助功能中打开 Clipy，即可自动粘贴。",
+      "dictateNoWords": "没有听到说话，所以没有粘贴任何内容。",
+      "dictateStartFailed": "Clipy 无法开始听写：{reason}",
+      "dictateFailed": "Clipy 无法把这段听写转成文字，所以没有粘贴任何内容。",
+      "dictateInterrupted": "因为开始了录制，听写已停止。没有粘贴任何内容。",
+      "dictateNeedsModelWindows": "听写会在这台电脑上把你说的话转成文字。请在 Clipy 设置的转录中下载转录模型，然后再按住按键。",
+      "talkCopiedOnlyWindows": "已复制。按 Ctrl+V 粘贴。"
     },
     "windowTitles": {
       "whatsNew": "Clipy 新功能",
+      "settings": "Clipy 设置",
       "selectWindow": "选择窗口",
       "clipboard": "剪贴板历史",
       "annotate": "标注截图",
       "welcome": "欢迎使用 Clipy",
       "notes": "笔记",
-      "localRecording": "Clipy 录制内容"
+      "localRecording": "Clipy 录制内容",
+      "dictation": "Clipy 听写"
     },
     "agentConsent": {
       "title": "Clipy：允许 AI 智能体录制吗？",
@@ -81,11 +95,22 @@
       "windowOffscreen": "该窗口已不在屏幕上。请将它移回可见区域后重试。",
       "micStartFailedWindows": "Clipy 无法启动你的麦克风，因此这段录制没有麦克风声音。请打开“设置 > 隐私和安全性 > 麦克风”，允许桌面应用使用麦克风，或选择其他麦克风。",
       "micSilentWindows": "未检测到麦克风输入。请确认麦克风没有静音，并已在“设置 > 隐私和安全性 > 麦克风”中获得允许，或选择其他输入设备。",
-      "micStoppedWindows": "未检测到麦克风输入。你的麦克风已停止发送音频。请确认它已连接，或选择其他输入设备。"
+      "micStoppedWindows": "未检测到麦克风输入。你的麦克风已停止发送音频。请确认它已连接，或选择其他输入设备。",
+      "talkKeyUnsupported": "请单独使用一个按键：Option、右 Option、Control、Fn、右 Shift 或 F1 到 F20。按住字母键会输入文字，而 Command 会让 Control 无法高亮。",
+      "dictationMicUnavailable": "无法打开麦克风。请检查 Clipy 录制设置中选择的麦克风，以及系统设置的隐私与安全性中的麦克风权限。",
+      "talkKeyInUse": "这个按键已被另一种录制使用（Option 也包含右 Option）。请换一个按键，或先在那里清除它。",
+      "dictationMicUnavailableWindows": "无法打开麦克风。请检查 Clipy 录制设置中选择的麦克风，并确认 Windows 设置的隐私和安全性、麦克风中已开启麦克风访问。",
+      "talkKeyUnsupportedWindows": "请单独使用一个按键：Ctrl、右 Ctrl、右 Shift 或 F1 到 F20。按住字母键会输入文字，松开 Alt 会打开应用的菜单，而 Windows 键属于 Win+H 等 Windows 快捷键。"
     }
   },
   "app": {
     "loading": "正在加载 Clipy…",
+    "localEditionMismatch": {
+      "title": "此 Clipy Local 构建的版本不匹配",
+      "body": "此窗口是为 Clipy Local 构建的，但运行它的是{binary}。请使用 pnpm tauri:build（或 pnpm tauri:dev）重新构建，使两部分使用同一版本。",
+      "official": "{app} 官方应用",
+      "older": "较早的 {app} 版本"
+    },
     "firstLaunchUpdate": {
       "title": "正在获取最新版 Clipy",
       "body": "Clipy {version} 已发布。正在下载，让你从最新版本开始使用。",
@@ -121,6 +146,7 @@
     "openingSignIn": "正在打开登录…",
     "signInToRecord": "登录后即可本地录制",
     "totalOnDevice": "这台 {device} 上共 {size} · 未保留的内容 {days} 天后清除",
+    "totalOnDeviceNever": "这台 {device} 上共 {size} · 不会自动清除",
     "windowsAudio": "音频会在 Clipy 服务器上转写，随后从服务器删除。视频保留在这台电脑上。",
     "hidePrevious": "隐藏以前的录制",
     "previous": "以前的录制（{count}）",
@@ -243,7 +269,16 @@
     "clipboardClash": "{app} 也使用 {hotkey} 打开，可能会抢先响应这个按键。请卸载 {app}，或在“快捷键”中为“剪贴板”选择其他按键。",
     "shortcutsHint": "点击输入框，然后按下按键。",
     "localInfo": "本地录制及其 AREC 上下文保存在这台 {device} 的 Clipy 文件夹中，未保留的内容 {days} 天后清除。云端录制只在上传完成前保留本地副本。",
+    "localEditionInfo": "本地录制及其 AREC 上下文保存在这台 {device} 的 Clipy 文件夹中。除非选择保留，否则会在 {days} 天后删除。",
+    "localEditionInfoNever": "本地录制及其 AREC 上下文保存在这台 {device} 的 Clipy 文件夹中，不会自动清除。",
+    "localInfoNever": "本地录制及其 AREC 上下文保存在这台 {device} 的 Clipy 文件夹中，不会自动清除。云端录制只在上传完成前保留本地副本。",
     "localInfoWindows": "Local AI 会在 Clipy 服务器上转写音频，随后从服务器删除；视频始终不会离开这台电脑。",
+    "retention": {
+      "title": "本地录制保留时间",
+      "subtitle": "超过期限且未保留的录制会移到废纸篓。",
+      "days": "{days} 天",
+      "never": "永不删除"
+    },
     "openArec": {
       "title": "AREC 准备好后自动打开",
       "subtitle": "本地录制完成后会立即在查看器中打开。关闭时不弹出窗口，但 AREC 路径仍会被复制，可以直接粘贴给你的智能体。"
@@ -561,6 +596,7 @@
     "startWithCountdown": "{label}（{seconds} 秒）",
     "starting": "正在开始…",
     "openSite": "打开 clipy.online",
+    "openLocalProject": "打开 Clipy Local 项目",
     "captureMode": "捕获模式",
     "recordVideo": "录制视频",
     "takeScreenshot": "截图",
@@ -585,6 +621,8 @@
       "local": "Local AI",
       "localShort": "在这台 {device} 上",
       "localHint": "将视频和 AREC 保存在这台 {device} 上",
+      "localEditionShort": "已保存在这台 {device} 上",
+      "localEditionHint": "视频、AREC 和转录文本都保存在这台 {device} 上",
       "whatLocal": "Local AI 能做什么",
       "preferences": "录制偏好设置"
     },
@@ -642,7 +680,8 @@
     "smaller": "缩小文字",
     "larger": "放大文字",
     "hide": "隐藏笔记",
-    "placeholder": "要点、链接，还有你总忘记提的那件事…"
+    "placeholder": "要点、链接，还有你总忘记提的那件事…",
+    "privacyFooter": "只有你能看到这些备注。它们不会出现在录制中。"
   },
   "webcamControls": {
     "small": "小摄像头",
@@ -730,6 +769,7 @@
     "failed": "无法启动摄像头。请检查“系统设置 > 隐私 > 摄像头”。"
   },
   "areaSelect": {
+    "adjustHint": "拖动四角调整大小，拖动内部移动 — 按 Enter 确认，按 Esc 取消",
     "video": {
       "title": "自定义大小录制",
       "hint": "精确录制你画出的尺寸。按 Esc 取消。",
@@ -907,6 +947,7 @@
       "screenshotBusy": "已有一张截图正在标注。",
       "screenshotFailed": "截图失败：{error}",
       "screenshotNote": "除非你点击“上传”，否则不会上传任何内容",
+      "screenshotNoteLocal": "数据不会离开这台电脑",
       "annotatingOff": "标注已关闭",
       "annotatingOffBody": "截图会直接复制到剪贴板。开启“复制前先标注”即可先进行标注。",
       "annotatingTurnOn": "开启标注",
@@ -964,7 +1005,8 @@
       "eyebrow": "欢迎使用 Clipy",
       "title": "录一次，人人都能看懂，你的智能体也一样。",
       "start": "开始",
-      "body": "录制你的屏幕、摄像头和声音，一停止就拿到链接，还能把录制内容作为可读上下文交给 Claude Code 或 Codex。我们来完成设置吧。"
+      "body": "录制你的屏幕、摄像头和声音，一停止就拿到链接，还能把录制内容作为可读上下文交给 Claude Code 或 Codex。我们来完成设置吧。",
+      "bodyLocal": "录制你的屏幕、摄像头画面和声音。视频保存在这台 {device} 上，Clipy 会生成转录文本和 AREC 文件，供 Claude Code、Codex 或 Cursor 等 AI 智能体读取。现在开始设置吧。"
     },
     "signIn": {
       "title": "登录 Clipy",
@@ -1060,6 +1102,7 @@
     },
     "visuals": {
       "linkCopied": "链接已复制",
+      "arecSaved": "AREC 已保存",
       "agentRead": "你的智能体已读取",
       "settings": {
         "general": "通用",
@@ -1115,6 +1158,7 @@
     "filterLabel": "显示",
     "clearAll": "全部清除",
     "clearAllTitle": "收藏的内容会保留",
+    "clearAllConfirm": "{count, plural, other {删除 # 项}}",
     "hint": "已通过 {hotkey} 打开。有些应用用这个快捷键粘贴纯文本。你可以在 Clipy 设置 → 偏好设置 → 快捷键中更改。",
     "dismissHint": "关闭提示",
     "headings": {

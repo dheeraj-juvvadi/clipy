@@ -3,8 +3,9 @@ import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { throwIfAborted } from "../audio.js";
 import { groupWordsIntoSegments, toTimeline, type TimedWord } from "../chunking.js";
-import type { AudioInput, EngineOutput } from "./common.js";
-import { joinUrl, ProviderError, requestJson, sleep } from "./http.js";
+import type { HostedProviderConfig } from "../types.js";
+import { languageCode, type AudioInput, type EngineOutput } from "./common.js";
+import { joinUrl, ProviderError, requestJson, sleep, tryPollJson } from "./http.js";
 
 export const REVAI_BASE_URL = "https://api.rev.ai";
 
@@ -76,7 +77,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
 
 export async function transcribeRevAI(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string },
+  config: HostedProviderConfig,
   limits: RevAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "revai";
@@ -90,8 +91,10 @@ export async function transcribeRevAI(
   const audio = await readFile(input.wavPath);
   const form = new FormData();
   form.append("media", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "audio.wav");
-  if (model) {
-    form.append("options", JSON.stringify({ transcriber: model }));
+  if (model || config.language) {
+    // Rev.ai expects the ISO 639-3 code for Mandarin.
+    const language = config.language === "zh" ? "cmn" : config.language;
+    form.append("options", JSON.stringify({ transcriber: model, language }));
   }
 
   const created = Job.safeParse(
@@ -111,6 +114,7 @@ export async function transcribeRevAI(
   const clock = new AbortController();
   const timer = setTimeout(() => clock.abort(), timeoutMs);
   const pollSignal = input.signal ? AbortSignal.any([input.signal, clock.signal]) : clock.signal;
+  const pollFailures = { count: 0 };
   try {
     while (job.status !== "transcribed") {
       if (job.status === "failed") throw new ProviderError(provider, undefined, "the provider reported an error for this audio");
@@ -119,7 +123,9 @@ export async function transcribeRevAI(
       }
       try {
         await sleep(pollMs, pollSignal);
-        const next = Job.safeParse(await requestJson(provider, jobUrl, { headers: auth }, pollSignal));
+        const raw = await tryPollJson(provider, jobUrl, { headers: auth }, pollSignal, pollFailures);
+        if (raw === null) continue;
+        const next = Job.safeParse(raw);
         if (!next.success) throw new ProviderError(provider, 200, "unexpected answer shape");
         job = next.data;
       } catch (err) {
@@ -147,8 +153,8 @@ export async function transcribeRevAI(
   const words = extractWords(transcript.data.monologues);
   input.onProgress?.(1);
   return {
-    segments: toTimeline(groupWordsIntoSegments(words)),
-    language: job.language || undefined,
+    segments: toTimeline(groupWordsIntoSegments(words), input.info.durationSec),
+    language: config.language ?? languageCode(job.language),
     engine: `revai${model ? `:${model}` : ""}`,
     gaps: [],
   };

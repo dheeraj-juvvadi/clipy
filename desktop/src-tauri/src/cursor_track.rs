@@ -687,7 +687,7 @@ pub fn current_cursor_position() -> Option<(i32, i32)> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let device = DeviceState::new();
+        let device = DeviceState::checked_new()?;
         current_mouse_sample(&device).map(|sample| (sample.x, sample.y))
     }
 }
@@ -712,8 +712,8 @@ const _: () = assert!(TYPED_KEY_CODE > 126 && (TYPED_KEY_CODE < 54 || TYPED_KEY_
 /// is the user's typed content, which Clipy does not capture (see the AXValue
 /// rule for click labels). Without this, a password or token typed during a
 /// take could be read back from `recording.cursor.json`, which the AREC points
-/// agents to, and from `recording.input-events.json`. Windows already records
-/// modifiers only.
+/// agents to, and from `recording.input-events.json`. Windows maps its keys
+/// onto the same slots (see `windows_key_slot`), so its sidecar reads the same.
 pub(crate) fn sidecar_key_code(key_code: u16) -> u16 {
     if (54..=63).contains(&key_code) {
         key_code
@@ -751,15 +751,17 @@ fn poll_loop(
     #[cfg(not(target_os = "macos"))]
     let _ = &click_elements;
     #[cfg(not(target_os = "macos"))]
-    let device = DeviceState::new();
+    let Some(device) = DeviceState::checked_new() else {
+        return;
+    };
     // Only macOS records a window by itself; the Windows app always records
     // the fixed area and never passes a timeline config.
     #[cfg(not(target_os = "macos"))]
     let _ = (&capture_timeline, &capture);
     let mut last_pos: Option<(i32, i32)> = None;
-    // device_query returns up to a handful of buttons; tracking 5 is
-    // enough for left/middle/right + back/forward and matches the typical
-    // mouse shape. Index 0 in `button_pressed` is the left button.
+    // Tracking 5 buttons is enough for left/right/middle + back/forward
+    // and matches the typical mouse shape. Index 0 of a sample's `buttons`
+    // is the left button, recorded as button 1.
     let mut last_buttons: [bool; 5] = [false; 5];
     let mut last_keys: [bool; KEY_STATES] = [false; KEY_STATES];
     // The overlay is reset to off when the recording's cursor-trail session
@@ -1560,6 +1562,13 @@ pub(crate) fn set_ignore_cursor_events<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     ignore: bool,
 ) -> tauri::Result<()> {
+    // Tao enables click-through on the native GDK window. Our overlays can
+    // still be hidden and unrealized when this request reaches its event loop.
+    #[cfg(target_os = "linux")]
+    if ignore {
+        let message = crate::unsupported_on_this_platform("Click-through overlays");
+        return Err(anyhow::Error::msg(message).into());
+    }
     #[cfg(target_os = "macos")]
     let change = own_click_through::begin_change();
     let result = window.set_ignore_cursor_events(ignore);
@@ -2502,13 +2511,22 @@ pub(crate) fn current_primary_button_active() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn current_primary_button_active() -> bool {
-    let device = DeviceState::new();
-    device
-        .get_mouse()
-        .button_pressed
-        .first()
-        .copied()
-        .unwrap_or(false)
+    let Some(device) = DeviceState::checked_new() else {
+        return false;
+    };
+    device_query_buttons(&device.get_mouse().button_pressed)[0]
+}
+
+/// `device_query` numbers buttons from 1: `button_pressed[0]` is always
+/// false, then come left, right, middle, back and forward (on Windows).
+/// Returns them from index 0, the left button, as the macOS sampler does.
+#[cfg(any(not(target_os = "macos"), test))]
+fn device_query_buttons(button_pressed: &[bool]) -> [bool; 5] {
+    let mut buttons = [false; 5];
+    for (index, slot) in buttons.iter_mut().enumerate() {
+        *slot = button_pressed.get(index + 1).copied().unwrap_or(false);
+    }
+    buttons
 }
 
 #[cfg(target_os = "macos")]
@@ -2692,24 +2710,55 @@ impl WindowEvidenceScope {
     }
 }
 
-/// Modifiers only, under the macOS key codes the sidecar and the key-moment
-/// fusion read (Control is 59, which is how a Flare hold is recognised).
-/// Other keys are deliberately not recorded on Windows.
 #[cfg(target_os = "windows")]
 fn current_keyboard_state() -> Option<[bool; KEY_STATES]> {
+    Some(keyboard_state_from_keycodes(held_keys()))
+}
+
+/// The slot a `device_query` key takes in the key-state map the poll loop
+/// diffs. Modifiers take their macOS virtual key code (54 to 63), which the
+/// sidecar keeps, so a Flare is still a held 59. Every other key takes a slot
+/// of its own outside 54..=63, which [`sidecar_key_code`] then records as
+/// [`TYPED_KEY_CODE`]: the sidecar learns that a key was typed, never which.
+///
+/// A slot per key, rather than one shared slot, keeps each press its own
+/// edge: rolled-over typing (S pressed while A is still down) is two presses,
+/// as it is on macOS, not one.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_key_slot(key: device_query::Keycode) -> usize {
     use device_query::Keycode;
-    let mut keys = [false; KEY_STATES];
-    for key in held_keys() {
-        let code = match key {
-            Keycode::LShift | Keycode::RShift => 56,
-            Keycode::LControl | Keycode::RControl => 59,
-            Keycode::LAlt | Keycode::RAlt => 58,
-            Keycode::LMeta | Keycode::RMeta => 55,
-            _ => continue,
-        };
-        keys[code] = true;
+    match key {
+        // Left and right share one code, as the Windows tracker always has.
+        Keycode::LShift | Keycode::RShift => 56,
+        Keycode::LControl | Keycode::RControl => 59,
+        Keycode::LAlt | Keycode::RAlt | Keycode::LOption | Keycode::ROption => 58,
+        Keycode::LMeta | Keycode::RMeta | Keycode::Command | Keycode::RCommand => 55,
+        // A modifier on macOS too; as a typed key it would break a Flare.
+        Keycode::CapsLock => 57,
+        other => {
+            // `Keycode` is a fieldless enum, so its discriminant is a stable
+            // index. Skip over the modifier range so no typed key lands in it;
+            // anything past the map (a key a later `device_query` adds) shares
+            // the last slot, which is still a typed key.
+            let index = other as usize;
+            let slot = if index < 54 { index } else { index + 10 };
+            slot.min(KEY_STATES - 1)
+        }
     }
-    Some(keys)
+}
+
+/// The key-state map for the keys `device_query` reports held on Windows.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn keyboard_state_from_keycodes(
+    held: impl IntoIterator<Item = device_query::Keycode>,
+) -> [bool; KEY_STATES] {
+    let mut keys = [false; KEY_STATES];
+    for key in held {
+        keys[windows_key_slot(key)] = true;
+    }
+    keys
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2720,14 +2769,10 @@ fn current_keyboard_state() -> Option<[bool; KEY_STATES]> {
 #[cfg(not(target_os = "macos"))]
 fn current_mouse_sample(device: &DeviceState) -> Option<MouseSample> {
     let mouse = device.get_mouse();
-    let mut buttons = [false; 5];
-    for (index, slot) in buttons.iter_mut().enumerate() {
-        *slot = mouse.button_pressed.get(index).copied().unwrap_or(false);
-    }
     Some(MouseSample {
         x: mouse.coords.0,
         y: mouse.coords.1,
-        buttons,
+        buttons: device_query_buttons(&mouse.button_pressed),
         cursor_type: current_cursor_type(),
     })
 }
@@ -2754,6 +2799,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_query_buttons_start_at_the_left_button() {
+        // device_query on Windows: [unused, left, right, middle, back, forward].
+        for slot in 1..6 {
+            let mut state = [false; 6];
+            state[slot] = true;
+            let pressed = device_query_buttons(&state).iter().position(|&down| down);
+            assert_eq!(pressed, Some(slot - 1), "device_query slot {slot}");
+        }
+        // The unused first slot is never a press, and a short list is padded.
+        assert_eq!(device_query_buttons(&[true]), [false; 5]);
+    }
+
+    #[test]
     fn sidecar_keeps_modifier_codes_so_flares_and_chords_still_read() {
         for code in 54..=63 {
             assert_eq!(sidecar_key_code(code), code);
@@ -2773,6 +2831,197 @@ mod tests {
         for code in [53, 49, 51, 123, 124, 125, 126] {
             assert_eq!(sidecar_key_code(code), TYPED_KEY_CODE);
         }
+    }
+
+    /// Every `device_query` 4.0.1 key, in declaration order.
+    #[cfg(not(target_os = "macos"))]
+    #[rustfmt::skip]
+    const ALL_KEYCODES: [device_query::Keycode; 112] = {
+        use device_query::Keycode::*;
+        [
+            Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, A, B, C, D, E, F, G, H,
+            I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, F1, F2, F3, F4, F5, F6, F7, F8,
+            F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20, Escape, Space, LControl,
+            RControl, LShift, RShift, LAlt, RAlt, Command, RCommand, LOption, ROption, LMeta,
+            RMeta, Enter, Up, Down, Left, Right, Backspace, CapsLock, Tab, Home, End, PageUp,
+            PageDown, Insert, Delete, Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5,
+            Numpad6, Numpad7, Numpad8, Numpad9, NumpadSubtract, NumpadAdd, NumpadDivide,
+            NumpadMultiply, NumpadEquals, NumpadEnter, NumpadDecimal, Grave, Minus, Equal,
+            LeftBracket, RightBracket, BackSlash, Semicolon, Apostrophe, Comma, Dot, Slash,
+        ]
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_windows_modifier(key: device_query::Keycode) -> bool {
+        use device_query::Keycode::*;
+        matches!(
+            key,
+            LControl
+                | RControl
+                | LShift
+                | RShift
+                | LAlt
+                | RAlt
+                | Command
+                | RCommand
+                | LOption
+                | ROption
+                | LMeta
+                | RMeta
+                | CapsLock
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_modifiers_keep_the_macos_codes_flares_are_read_from() {
+        use device_query::Keycode::*;
+        for (key, code) in [
+            (LControl, 59),
+            (RControl, 59),
+            (LShift, 56),
+            (RShift, 56),
+            (LAlt, 58),
+            (RAlt, 58),
+            (LMeta, 55),
+            (RMeta, 55),
+            (CapsLock, 57),
+        ] {
+            assert_eq!(windows_key_slot(key), code, "{key:?}");
+            assert_eq!(usize::from(sidecar_key_code(code as u16)), code);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn every_other_windows_key_is_recorded_as_typed_in_a_slot_of_its_own() {
+        let mut seen = std::collections::HashMap::new();
+        for key in ALL_KEYCODES
+            .into_iter()
+            .filter(|&k| !is_windows_modifier(k))
+        {
+            let slot = windows_key_slot(key);
+            assert!(slot < KEY_STATES, "{key:?} → {slot}");
+            assert!(
+                !(54..=63).contains(&slot),
+                "{key:?} landed on modifier {slot}"
+            );
+            assert_eq!(sidecar_key_code(slot as u16), TYPED_KEY_CODE, "{key:?}");
+            if let Some(other) = seen.insert(slot, key) {
+                panic!("{key:?} and {other:?} share slot {slot}");
+            }
+        }
+        assert_eq!(seen.len(), 99);
+    }
+
+    /// The key edges the poll loop records for successive `device_query`
+    /// readings, as sidecar `(kind, time_ms, key_code)`.
+    #[cfg(not(target_os = "macos"))]
+    fn windows_key_edges(
+        polls: &[(f64, &[device_query::Keycode])],
+    ) -> Vec<(&'static str, f64, u16)> {
+        let mut last = [false; KEY_STATES];
+        let mut edges = Vec::new();
+        for &(time, held) in polls {
+            let keys = keyboard_state_from_keycodes(held.iter().copied());
+            for (slot, was) in last.iter_mut().enumerate() {
+                if keys[slot] != *was {
+                    *was = keys[slot];
+                    let kind = if keys[slot] { "key_down" } else { "key_up" };
+                    edges.push((kind, time, sidecar_key_code(slot as u16)));
+                }
+            }
+        }
+        edges
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_records_a_key_pressed_under_control_as_typed() {
+        use device_query::Keycode::{LControl, Z};
+        let ctrl: &[_] = &[LControl];
+        let ctrl_z: &[_] = &[LControl, Z];
+        let edges = windows_key_edges(&[
+            (2_000.0, ctrl),
+            (2_300.0, ctrl_z),
+            (2_390.0, ctrl),
+            (2_700.0, ctrl_z),
+            (2_790.0, ctrl),
+            (3_100.0, ctrl_z),
+            (3_190.0, ctrl),
+            (3_500.0, &[]),
+        ]);
+        let typed = TYPED_KEY_CODE;
+        assert_eq!(
+            edges,
+            vec![
+                ("key_down", 2_000.0, 59),
+                ("key_down", 2_300.0, typed),
+                ("key_up", 2_390.0, typed),
+                ("key_down", 2_700.0, typed),
+                ("key_up", 2_790.0, typed),
+                ("key_down", 3_100.0, typed),
+                ("key_up", 3_190.0, typed),
+                ("key_up", 3_500.0, 59),
+            ]
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_rolled_over_typing_is_one_press_per_key() {
+        use device_query::Keycode::{A, S};
+        let edges = windows_key_edges(&[(0.0, &[A]), (40.0, &[A, S]), (80.0, &[S]), (120.0, &[])]);
+        let downs = edges
+            .iter()
+            .filter(|(kind, ..)| *kind == "key_down")
+            .count();
+        assert_eq!(downs, 2);
+        assert!(edges.iter().all(|&(_, _, code)| code == TYPED_KEY_CODE));
+    }
+
+    /// The reproduction from issue #538: Ctrl held 2000 to 3500 ms, Z pressed
+    /// three times, pointer resting at (400, 300) in a 10 s take. Recorded as
+    /// Windows used to (Control only) the planner makes it a Flare; recorded
+    /// as Windows now does, it is a shortcut and no Flare.
+    #[cfg(not(target_os = "macos"))]
+    #[cfg(feature = "local")]
+    #[test]
+    fn windows_control_shortcut_is_not_planned_as_a_flare() {
+        use device_query::Keycode::{LControl, Z};
+        let ctrl: &[_] = &[LControl];
+        let ctrl_z: &[_] = &[LControl, Z];
+        let edges = windows_key_edges(&[
+            (2_000.0, ctrl),
+            (2_300.0, ctrl_z),
+            (2_390.0, ctrl),
+            (2_700.0, ctrl_z),
+            (2_790.0, ctrl),
+            (3_100.0, ctrl_z),
+            (3_190.0, ctrl),
+            (3_500.0, &[]),
+        ]);
+        let plan = |keys: &[(&str, f64, u16)]| {
+            let mut interactions: Vec<serde_json::Value> = [0.0, 600.0, 9_000.0]
+                .iter()
+                .map(|t| serde_json::json!({"kind": "move", "time_ms": t, "x": 400, "y": 300}))
+                .collect();
+            interactions.extend(keys.iter().map(|(kind, time, code)| {
+                serde_json::json!({"kind": kind, "time_ms": time, "key_code": code})
+            }));
+            let input: clipy_local_moments::Input = serde_json::from_value(serde_json::json!({
+                "durationMs": 10_000,
+                "interactions": interactions,
+            }))
+            .unwrap();
+            clipy_local_moments::plan_rules(&input).moments
+        };
+        let is_flare =
+            |m: &clipy_local_moments::Moment| m.source == clipy_local_moments::MomentSource::Flare;
+
+        let control_only: Vec<_> = edges.iter().copied().filter(|e| e.2 == 59).collect();
+        assert!(plan(&control_only).iter().any(is_flare));
+        assert!(!plan(&edges).iter().any(is_flare));
     }
 
     fn listed(

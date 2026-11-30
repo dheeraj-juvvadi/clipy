@@ -291,6 +291,9 @@ pub fn set_recording_controls_hint(
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     app.manage(HintState::default());
     app.manage(DockState::default());
+    // Only capture backends use the recording hint. A hidden GTK window has
+    // no native surface at startup on Linux.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(window) = app.get_webview_window("recording-hint") {
         // Hints never own mouse input, even over another application's
         // controls. Except on Windows 10 2004 and later: click-through makes
@@ -308,7 +311,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         #[cfg(target_os = "windows")]
         let click_through = !excludable
             || crate::commands::windows_build().map_or(true, |build| build >= 22000);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let click_through = true;
         if click_through {
             crate::cursor_track::set_ignore_cursor_events(&window, true)?;

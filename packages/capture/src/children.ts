@@ -41,9 +41,18 @@ function hook(): void {
 export function trackChild<T extends ChildProcess>(child: T, signal: NodeJS.Signals = "SIGTERM"): T {
   if (gone(child)) return child;
   live.set(child, signal);
-  const forget = () => live.delete(child);
+  // "error" also fires for a child that is still running, when kill() or an
+  // IPC send fails. Only one that never started (no pid) is gone for good;
+  // anything else stays tracked until "exit", so process exit still stops it.
+  const onError = () => {
+    if (child.pid === undefined || gone(child)) forget();
+  };
+  const forget = () => {
+    live.delete(child);
+    child.off("error", onError);
+  };
   child.once("exit", forget);
-  child.once("error", forget);
+  child.on("error", onError);
   hook();
   return child;
 }

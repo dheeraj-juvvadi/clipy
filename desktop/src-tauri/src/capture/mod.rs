@@ -4,6 +4,15 @@
 
 #![allow(dead_code)]
 
+/// Reject before asking for consent, opening devices or creating a take.
+pub(crate) fn ensure_supported() -> Result<(), String> {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        Ok(())
+    } else {
+        Err(crate::unsupported_on_this_platform("Capture"))
+    }
+}
+
 pub mod failure;
 pub mod level;
 pub mod mic_reopen;

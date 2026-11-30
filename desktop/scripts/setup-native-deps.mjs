@@ -12,14 +12,19 @@
  *     at its headers and libraries when compiling.
  *
  * Runs again only when the pinned version or architecture changes (a
- * `.version` file records the last unpack). Other platforms: nothing to do.
+ * `.version` file records the last unpack).
+ *
+ * Linux: links `native-deps/include` and `native-deps/lib` to the system
+ * FFmpeg that pkg-config reports (Debian and Ubuntu keep it under a multiarch
+ * directory that ffmpeg-sys-next would not otherwise find), so the same
+ * `FFMPEG_DIR` works there. Windows: nothing to do (CI sets `FFMPEG_DIR`).
  */
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -93,7 +98,37 @@ async function signDylibs(dir) {
   );
 }
 
+/** Points `outDir` at the FFmpeg development files pkg-config knows about. */
+async function linkSystemFfmpeg() {
+  /** @param {string} variable */
+  const pkgVar = async (variable) => {
+    try {
+      return (await run("pkg-config", [`--variable=${variable}`, "libavcodec"])).stdout.trim();
+    } catch {
+      throw new Error("FFmpeg development files not found: install them first (see desktop/README.md, Linux)");
+    }
+  };
+  const include = await pkgVar("includedir");
+  const lib = await pkgVar("libdir");
+  // Debian and Ubuntu report /usr/include, but the headers are in the multiarch directory.
+  const headers = [join(include, basename(lib)), include].find((dir) => existsSync(join(dir, "libavcodec", "avcodec.h")));
+  if (!headers) throw new Error(`libavcodec/avcodec.h is not under ${include}`);
+
+  await rm(outDir, { recursive: true, force: true });
+  await mkdir(outDir, { recursive: true });
+  await symlink(headers, join(outDir, "include"));
+  await symlink(lib, join(outDir, "lib"));
+  log(`linked system FFmpeg (${headers}, ${lib})`);
+}
+
 async function main() {
+  if (process.platform === "linux") {
+    if (process.env.FFMPEG_DIR) {
+      log("using FFmpeg from FFMPEG_DIR");
+      return;
+    }
+    return linkSystemFfmpeg();
+  }
   if (process.platform !== "darwin") {
     log(`nothing to do on ${process.platform}`);
     return;

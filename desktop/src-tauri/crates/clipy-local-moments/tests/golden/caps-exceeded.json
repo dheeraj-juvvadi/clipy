@@ -2998,7 +2998,7 @@
         "frame_at_ms": 46280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.4861,
+        "x": 0.3819,
         "y": 0.7778
       },
       {
@@ -3006,7 +3006,7 @@
         "frame_at_ms": 47880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.5903,
+        "x": 0.4861,
         "y": 0.7778
       },
       {
@@ -3030,7 +3030,7 @@
         "frame_at_ms": 53780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.1736,
+        "x": 0.0694,
         "y": 0.7778
       },
       {
@@ -3038,7 +3038,7 @@
         "frame_at_ms": 55380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.2778,
+        "x": 0.1736,
         "y": 0.7778
       },
       {
@@ -3062,7 +3062,7 @@
         "frame_at_ms": 61280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.6944,
+        "x": 0.5903,
         "y": 0.7778
       },
       {
@@ -3070,7 +3070,7 @@
         "frame_at_ms": 62880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.7986,
+        "x": 0.6944,
         "y": 0.7778
       },
       {
@@ -3094,7 +3094,7 @@
         "frame_at_ms": 68780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.3819,
+        "x": 0.2778,
         "y": 0.7778
       },
       {
@@ -3102,7 +3102,7 @@
         "frame_at_ms": 70380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.4861,
+        "x": 0.3819,
         "y": 0.7778
       },
       {
@@ -3126,7 +3126,7 @@
         "frame_at_ms": 76280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.0694,
+        "x": 0.7986,
         "y": 0.7778
       },
       {
@@ -3134,7 +3134,7 @@
         "frame_at_ms": 77880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.1736,
+        "x": 0.0694,
         "y": 0.7778
       },
       {
@@ -3158,7 +3158,7 @@
         "frame_at_ms": 83780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.5903,
+        "x": 0.4861,
         "y": 0.7778
       },
       {
@@ -3166,7 +3166,7 @@
         "frame_at_ms": 85380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.6944,
+        "x": 0.5903,
         "y": 0.7778
       },
       {
@@ -3182,7 +3182,7 @@
         "frame_at_ms": 91280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.2778,
+        "x": 0.1736,
         "y": 0.7778
       },
       {
@@ -3190,7 +3190,7 @@
         "frame_at_ms": 92880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.3819,
+        "x": 0.2778,
         "y": 0.7778
       },
       {
@@ -3206,7 +3206,7 @@
         "frame_at_ms": 98780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.7986,
+        "x": 0.6944,
         "y": 0.7778
       },
       {
@@ -3292,7 +3292,7 @@
         "frame_at_ms": 46280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.4861,
+        "x": 0.3819,
         "y": 0.7778
       },
       {
@@ -3300,7 +3300,7 @@
         "frame_at_ms": 47880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.5903,
+        "x": 0.4861,
         "y": 0.7778
       },
       {
@@ -3324,7 +3324,7 @@
         "frame_at_ms": 53780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.1736,
+        "x": 0.0694,
         "y": 0.7778
       },
       {
@@ -3332,7 +3332,7 @@
         "frame_at_ms": 55380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.2778,
+        "x": 0.1736,
         "y": 0.7778
       },
       {
@@ -3356,7 +3356,7 @@
         "frame_at_ms": 61280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.6944,
+        "x": 0.5903,
         "y": 0.7778
       },
       {
@@ -3364,7 +3364,7 @@
         "frame_at_ms": 62880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.7986,
+        "x": 0.6944,
         "y": 0.7778
       },
       {
@@ -3388,7 +3388,7 @@
         "frame_at_ms": 68780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.3819,
+        "x": 0.2778,
         "y": 0.7778
       },
       {
@@ -3396,7 +3396,7 @@
         "frame_at_ms": 70380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.4861,
+        "x": 0.3819,
         "y": 0.7778
       },
       {
@@ -3420,7 +3420,7 @@
         "frame_at_ms": 76280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.0694,
+        "x": 0.7986,
         "y": 0.7778
       },
       {
@@ -3428,7 +3428,7 @@
         "frame_at_ms": 77880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.1736,
+        "x": 0.0694,
         "y": 0.7778
       },
       {
@@ -3452,7 +3452,7 @@
         "frame_at_ms": 83780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.5903,
+        "x": 0.4861,
         "y": 0.7778
       },
       {
@@ -3460,7 +3460,7 @@
         "frame_at_ms": 85380,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.6944,
+        "x": 0.5903,
         "y": 0.7778
       },
       {
@@ -3476,7 +3476,7 @@
         "frame_at_ms": 91280,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.2778,
+        "x": 0.1736,
         "y": 0.7778
       },
       {
@@ -3484,7 +3484,7 @@
         "frame_at_ms": 92880,
         "reason": "Highlights this spot with Flare for 0.9s (no narration at this moment)",
         "source": "flare",
-        "x": 0.3819,
+        "x": 0.2778,
         "y": 0.7778
       },
       {
@@ -3500,7 +3500,7 @@
         "frame_at_ms": 98780,
         "reason": "Highlights this spot with Flare for 0.8s (no narration at this moment)",
         "source": "flare",
-        "x": 0.7986,
+        "x": 0.6944,
         "y": 0.7778
       },
       {

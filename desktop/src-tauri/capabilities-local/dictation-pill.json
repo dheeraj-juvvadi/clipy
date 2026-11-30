@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dictation-pill",
+  "description": "Receive the dictation pill's state and microphone level",
+  "windows": ["dictation-pill"],
+  "permissions": ["core:event:default"]
+}

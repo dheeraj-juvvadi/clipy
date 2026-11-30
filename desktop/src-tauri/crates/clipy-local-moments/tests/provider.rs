@@ -73,6 +73,90 @@ async fn sends_the_planner_request() {
     assert_eq!(user["cursorContext"], Value::Null);
 }
 
+// LM Studio 0.4.21's response to the planner's json_object request.
+const FORMAT_ERROR: &str = r#"{"error":"'response_format.type' must be 'json_schema' or 'text'"}"#;
+
+#[tokio::test]
+async fn uses_an_object_schema_when_the_provider_rejects_json_object() {
+    let server = serve(|n| match n {
+        0 => Reply::json(400, FORMAT_ERROR),
+        _ => Reply::completion(GOOD),
+    })
+    .await;
+    let plan = plan_with_provider(&input(), &config(&server.base_url))
+        .await
+        .unwrap();
+    assert_eq!(plan.planner, Planner::RulesAndModel);
+    assert_eq!(plan.moments[0].source, MomentSource::Spoken);
+
+    let seen = server.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, seen[1].path);
+    assert_eq!(
+        seen[1].header("authorization"),
+        Some("Bearer sk-test-secret")
+    );
+    let mut expected: Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!(
+        expected["response_format"],
+        serde_json::json!({"type": "json_object"})
+    );
+    expected["response_format"] = serde_json::json!({
+        "type": "json_schema", "json_schema": {"name": "json_object", "schema": {"type": "object"}}
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[1].body).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn format_retry_shares_the_deadline_and_later_attempts_keep_the_schema() {
+    // Each reply fits on its own. Together the first two exceed one attempt.
+    let server = serve(|n| match n {
+        0 => Reply {
+            delay: Duration::from_millis(600),
+            ..Reply::json(400, FORMAT_ERROR)
+        },
+        1 => Reply {
+            delay: Duration::from_millis(600),
+            ..Reply::completion(GOOD)
+        },
+        _ => Reply::completion(GOOD),
+    })
+    .await;
+    let mut c = config(&server.base_url);
+    c.attempt_timeout = Duration::from_secs(1);
+    plan_with_provider(&input(), &c).await.unwrap();
+    let formats: Vec<_> = server
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["response_format"]["type"].clone())
+        .collect();
+    assert_eq!(formats, ["json_object", "json_schema", "json_schema"]);
+}
+
+#[tokio::test]
+async fn format_negotiation_is_bounded() {
+    for (diagnostic, requests) in [
+        (FORMAT_ERROR.to_string(), 2),
+        (format!("{FORMAT_ERROR}{}", " ".repeat(8192)), 1),
+    ] {
+        let server = serve(move |_| Reply::json(400, diagnostic.clone())).await;
+        let error = plan_with_provider(&input(), &config(&server.base_url))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PlannerError::Http {
+                status: 400,
+                transient: false
+            }
+        );
+        assert_eq!(server.requests().len(), requests);
+    }
+}
+
 #[tokio::test]
 async fn no_key_means_no_authorization_header_and_preset_headers_are_sent() {
     let server = serve(|_| Reply::completion(GOOD)).await;
@@ -157,6 +241,81 @@ async fn does_not_retry_configuration_errors() {
     }
 }
 
+/// A 400 the way OpenAI words it when a reasoning model refuses `param`.
+fn refuses(param: &str) -> Reply {
+    let message = match param {
+        "max_tokens" => "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        "temperature" => "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.",
+        _ => "Invalid 'messages'.",
+    };
+    let body = serde_json::json!({"error": {"message": message, "type": "invalid_request_error", "param": param}});
+    Reply::json(400, body.to_string())
+}
+
+#[tokio::test]
+async fn retries_reasoning_models_with_max_completion_tokens() {
+    for param in ["max_tokens", "temperature"] {
+        let server = serve(move |n| match n {
+            0 => refuses(param),
+            _ => Reply::completion(GOOD),
+        })
+        .await;
+        let plan = plan_with_provider(&input(), &config(&server.base_url))
+            .await
+            .unwrap();
+        assert_eq!(plan.planner, Planner::RulesAndModel, "{param}");
+        let seen = server.requests();
+        assert_eq!(seen.len(), 2, "{param}");
+        let mut first: Value = serde_json::from_str(&seen[0].body).unwrap();
+        let mut second: Value = serde_json::from_str(&seen[1].body).unwrap();
+        assert_eq!(second["max_completion_tokens"], 4096, "{param}");
+        assert!(second.get("max_tokens").is_none(), "{param}");
+        assert!(second.get("temperature").is_none(), "{param}");
+        // Nothing else in the request changes.
+        let first = first.as_object_mut().unwrap();
+        first.remove("max_tokens");
+        first.remove("temperature");
+        second
+            .as_object_mut()
+            .unwrap()
+            .remove("max_completion_tokens");
+        assert_eq!(Value::Object(first.clone()), second, "{param}");
+    }
+}
+
+#[tokio::test]
+async fn switches_to_the_reasoning_form_only_once() {
+    let server = serve(|_| refuses("max_tokens")).await;
+    let error = plan_with_provider(&input(), &config(&server.base_url))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PlannerError::Http {
+            status: 400,
+            transient: false
+        }
+    );
+    assert_eq!(server.requests().len(), 2);
+    assert_safe(&error);
+}
+
+#[tokio::test]
+async fn does_not_retry_a_400_about_something_else() {
+    let server = serve(|_| refuses("messages")).await;
+    let error = plan_with_provider(&input(), &config(&server.base_url))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PlannerError::Http {
+            status: 400,
+            transient: false
+        }
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn retries_invalid_output_then_reports_it() {
     let server = serve(|n| match n {
@@ -202,7 +361,34 @@ async fn retries_invalid_output_then_reports_it() {
     let error = plan_with_provider(&input(), &config(&server.base_url))
         .await
         .unwrap_err();
-    assert_eq!(error, PlannerError::EmptyCompletion { status: 200 });
+    assert_eq!(error, PlannerError::Unparseable { status: 200 });
+    assert_eq!(server.requests().len(), 3);
+
+    // Content parts are not the JSON text the planner asked for, even when they hold some.
+    let server = serve(|_| {
+        Reply::json(
+            200,
+            r#"{"choices":[{"message":{"content":["{\"moments\":[]}"]}}]}"#,
+        )
+    })
+    .await;
+    let error = plan_with_provider(&input(), &config(&server.base_url))
+        .await
+        .unwrap_err();
+    assert_eq!(error, PlannerError::Unparseable { status: 200 });
+}
+
+#[tokio::test]
+async fn accepts_prose_before_the_fenced_json() {
+    let answer = format!("Here are the moments:\n```json\n{GOOD}\n```");
+    let server = serve(move |_| Reply::completion(&answer)).await;
+    let plan = plan_with_provider(&input(), &config(&server.base_url))
+        .await
+        .unwrap();
+    assert_eq!(plan.planner, Planner::RulesAndModel);
+    assert_eq!(plan.moments.len(), 1);
+    assert_eq!(plan.moments[0].timestamp_ms, 1000);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]

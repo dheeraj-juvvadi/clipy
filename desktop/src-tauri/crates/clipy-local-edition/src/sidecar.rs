@@ -10,6 +10,8 @@
 //! else in the sidecar (cursor shapes, source metadata, render positions) is
 //! never copied, so it cannot reach a provider.
 
+use std::collections::{HashMap, VecDeque};
+
 use clipy_local_moments::{
     CaptureGeometry, CaptureSample, ClickElement, Input, InteractionEvent, KeycodeDialect, Plan,
     TranscriptSegment,
@@ -19,8 +21,7 @@ use serde_json::{json, Value};
 use crate::text::{clip_bytes, clip_utf16, utf16_len};
 
 /// Interaction events a provider request carries (the planner's input
-/// limit). Gesture evidence (button, key and annotation edges) is kept
-/// first; scrolls and moves are strided into what is left.
+/// limit). [`bounded_indices`] says what is kept when there are more.
 pub const PROVIDER_EVENT_BUDGET: usize = 8000;
 /// Click labels a provider request carries.
 pub const PROVIDER_CLICK_ELEMENTS: usize = 2000;
@@ -44,7 +45,6 @@ const KINDS: [&str; 7] = [
     "key_up",
     "annotation",
 ];
-const MANDATORY: [&str; 5] = ["down", "up", "key_down", "key_up", "annotation"];
 
 fn finite(value: &Value, key: &str) -> Option<f64> {
     value
@@ -201,37 +201,163 @@ pub fn rules_input(segments: &[Value], sidecar: &Value, duration_ms: u64) -> Inp
 /// `Input::validate` for any recording up to twelve hours.
 pub fn provider_input(segments: &[Value], sidecar: &Value, duration_ms: u64) -> Input {
     let mut input = input(segments, sidecar, duration_ms);
-    let all = std::mem::take(&mut input.interactions);
-    if all.len() > PROVIDER_EVENT_BUDGET {
-        let mandatory: Vec<usize> = (0..all.len())
-            .filter(|&i| MANDATORY.contains(&all[i].kind.as_str()))
-            .take(PROVIDER_EVENT_BUDGET)
+    if input.interactions.len() > PROVIDER_EVENT_BUDGET {
+        let keep = bounded_indices(&input.interactions);
+        input.interactions = keep
+            .into_iter()
+            .map(|i| input.interactions[i].clone())
             .collect();
-        let remaining = PROVIDER_EVENT_BUDGET - mandatory.len();
-        let scrolls: Vec<usize> = (0..all.len())
-            .filter(|&i| all[i].kind == "scroll")
-            .collect();
-        let moves: Vec<usize> = (0..all.len()).filter(|&i| all[i].kind == "move").collect();
-        let scrolls = stride(&scrolls, (remaining / 2).min(scrolls.len()));
-        let moves = stride(&moves, remaining - scrolls.len());
-        let mut keep: Vec<usize> = mandatory;
-        keep.extend(scrolls);
-        keep.extend(moves);
-        keep.sort_unstable();
-        input.interactions = keep.into_iter().map(|i| all[i].clone()).collect();
-    } else {
-        input.interactions = all;
     }
     input.click_elements.truncate(PROVIDER_CLICK_ELEMENTS);
     input
 }
 
-fn stride(items: &[usize], budget: usize) -> Vec<usize> {
-    if budget == 0 || items.is_empty() {
-        return Vec::new();
+/// Room held back for scrolls and pointer moves, so that a lot of typing
+/// cannot push all of them out. A Flare needs moves to have a position.
+const MOTION_RESERVE: usize = PROVIDER_EVENT_BUDGET / 4;
+
+/// The macOS Control key codes (see [`SIDECAR_KEYCODES`]).
+fn is_control(code: f64) -> bool {
+    code == 59.0 || code == 62.0
+}
+
+/// The macOS modifier key codes: one pressed during a Control hold does not
+/// make a chord.
+fn is_modifier(code: f64) -> bool {
+    (54.0..=63.0).contains(&code)
+}
+
+/// Events that must be kept or dropped together: a press and its release.
+type Unit = Vec<usize>;
+
+/// Interaction events sorted by how much the planner depends on them.
+#[derive(Default)]
+struct Classes {
+    /// Control, chords and pen annotations.
+    gestures: Vec<Unit>,
+    clicks: Vec<Unit>,
+    typing: Vec<Unit>,
+    /// Pointer moves while Control is held: where a Flare was drawn.
+    held_moves: Vec<usize>,
+    moves: Vec<usize>,
+    scrolls: Vec<usize>,
+}
+
+/// `events` must be in time order.
+fn classify(events: &[InteractionEvent]) -> Classes {
+    #[derive(Clone, Copy)]
+    enum Press {
+        Chord,
+        Typing(usize),
+        Click(usize),
     }
-    let step = items.len().div_ceil(budget).max(1);
-    items.iter().step_by(step).copied().take(budget).collect()
+    let mut classes = Classes::default();
+    // Presses waiting for their release, per key code or button.
+    let mut open: HashMap<(bool, Option<u32>), VecDeque<Press>> = HashMap::new();
+    let mut held = 0u32;
+    for (i, event) in events.iter().enumerate() {
+        let kind = event.kind.as_str();
+        let is_key = kind.starts_with("key_");
+        let code = if is_key { event.key_code } else { event.button };
+        // Both are whole numbers in range (see `integer_in`).
+        let id = (is_key, code.map(|c| c as u32));
+        match kind {
+            "move" if held > 0 => classes.held_moves.push(i),
+            "move" => classes.moves.push(i),
+            "scroll" => classes.scrolls.push(i),
+            "key_down" | "key_up" if code.is_some_and(is_control) => {
+                held = if kind == "key_down" { held + 1 } else { 0 };
+                classes.gestures.push(vec![i]);
+            }
+            "key_down" if held > 0 && code.is_some_and(|c| !is_modifier(c)) => {
+                classes.gestures.push(vec![i]);
+                open.entry(id).or_default().push_back(Press::Chord);
+            }
+            "key_down" => {
+                open.entry(id)
+                    .or_default()
+                    .push_back(Press::Typing(classes.typing.len()));
+                classes.typing.push(vec![i]);
+            }
+            "down" => {
+                open.entry(id)
+                    .or_default()
+                    .push_back(Press::Click(classes.clicks.len()));
+                classes.clicks.push(vec![i]);
+            }
+            "key_up" | "up" => match open.get_mut(&id).and_then(VecDeque::pop_front) {
+                Some(Press::Chord) => classes.gestures.push(vec![i]),
+                Some(Press::Typing(unit)) => classes.typing[unit].push(i),
+                Some(Press::Click(unit)) => classes.clicks[unit].push(i),
+                // A release whose press was not recorded stands alone.
+                None if is_key => classes.typing.push(vec![i]),
+                None => classes.clicks.push(vec![i]),
+            },
+            _ => classes.gestures.push(vec![i]),
+        }
+    }
+    classes
+}
+
+/// `count` of `items`, spread evenly across them.
+fn evenly<T: Clone>(items: &[T], count: usize) -> Vec<T> {
+    if items.len() <= count {
+        return items.to_vec();
+    }
+    (0..count)
+        .map(|k| items[k * items.len() / count].clone())
+        .collect()
+}
+
+/// Whole units, spread across the recording, holding at most `room` events.
+fn sample_units(units: &[Unit], room: usize) -> Vec<usize> {
+    if units.iter().map(Vec::len).sum::<usize>() <= room {
+        return units.concat();
+    }
+    let mut count = units.len().min(room);
+    loop {
+        let chosen = evenly(units, count).concat();
+        if chosen.len() <= room {
+            return chosen;
+        }
+        // Over by n events: units hold at most two, so drop at least n / 2.
+        count -= (chosen.len() - room).div_ceil(2).min(count);
+    }
+}
+
+/// Which events a provider request keeps, in their original order, when there
+/// are more than the budget. Button, key and annotation events come first, in
+/// this order: gestures, clicks, then typing. Whatever is thinned is thinned
+/// across the whole recording, never cut off at the end.
+fn bounded_indices(events: &[InteractionEvent]) -> Vec<usize> {
+    let classes = classify(events);
+    let motion = classes.held_moves.len() + classes.moves.len() + classes.scrolls.len();
+    let edge_room = PROVIDER_EVENT_BUDGET - motion.min(MOTION_RESERVE);
+
+    let mut keep = Vec::with_capacity(PROVIDER_EVENT_BUDGET);
+    for units in [&classes.gestures, &classes.clicks, &classes.typing] {
+        let room = edge_room - keep.len();
+        keep.extend(sample_units(units, room));
+    }
+
+    // Held moves get at most half of what is left, unless the other motion
+    // does not need the rest, so a long hold cannot take it all.
+    let remaining = PROVIDER_EVENT_BUDGET - keep.len();
+    let others = classes.moves.len() + classes.scrolls.len();
+    let held_room = (remaining / 2).max(remaining.saturating_sub(others));
+    let held = evenly(&classes.held_moves, held_room);
+
+    // Scrolls get up to half of the rest, more if the moves do not need it.
+    let remaining = remaining - held.len();
+    let scroll_room = (remaining / 2).max(remaining.saturating_sub(classes.moves.len()));
+    let scrolls = evenly(&classes.scrolls, scroll_room);
+    let moves = evenly(&classes.moves, remaining - scrolls.len());
+
+    keep.extend(held);
+    keep.extend(scrolls);
+    keep.extend(moves);
+    keep.sort_unstable();
+    keep
 }
 
 /// The plan as `{"schemaVersion":2,"moments":[...]}`, the shape the app's
@@ -325,9 +451,7 @@ mod tests {
         }
         let segments = vec![json!({"startMs":0,"endMs":25_000,"text":"past the end"})];
         let input = provider_input(&segments, &sidecar(events), 20_000);
-        // The stride rounds up, so moves fill most but not all of the rest.
-        let sent = input.interactions.len();
-        assert!(sent <= PROVIDER_EVENT_BUDGET && sent > 7_500, "{sent}");
+        assert_eq!(input.interactions.len(), PROVIDER_EVENT_BUDGET);
         assert_eq!(
             input
                 .interactions
@@ -353,6 +477,132 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    fn key(events: &mut Vec<Value>, t: f64, code: u32) {
+        events.push(json!({"kind":"key_down","time_ms":t,"key_code":code}));
+        events.push(json!({"kind":"key_up","time_ms":t + 50.0,"key_code":code}));
+    }
+
+    /// Down and up counts per key code or button must match: no half pairs.
+    fn assert_whole_pairs(input: &Input) {
+        let mut open = std::collections::HashMap::new();
+        for e in &input.interactions {
+            let (id, step) = match e.kind.as_str() {
+                "key_down" => (("key", e.key_code.map(|c| c as i64)), 1),
+                "key_up" => (("key", e.key_code.map(|c| c as i64)), -1),
+                "down" => (("button", e.button.map(|b| b as i64)), 1),
+                "up" => (("button", e.button.map(|b| b as i64)), -1),
+                _ => continue,
+            };
+            let count = open.entry(id).or_insert(0);
+            *count += step;
+            assert!(
+                (0..=1).contains(count),
+                "unpaired {} at {}",
+                e.kind,
+                e.time_ms
+            );
+        }
+        assert!(
+            open.values().all(|count| *count == 0),
+            "unreleased: {open:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_and_a_flare_after_a_lot_of_typing_still_reach_the_provider() {
+        let mut events = Vec::new();
+        for i in 0..4500 {
+            key(&mut events, 1000.0 + i as f64 * 200.0, 0);
+        }
+        events.push(json!({"kind":"down","time_ms":1_000_000.0,"button":1,"x":200,"y":100}));
+        events.push(json!({"kind":"up","time_ms":1_000_100.0,"button":1,"x":200,"y":100}));
+        events.push(json!({"kind":"key_down","time_ms":1_100_000.0,"key_code":59}));
+        for k in 0..15 {
+            events.push(
+                json!({"kind":"move","time_ms":1_100_000.0 + k as f64 * 100.0,"x":300 + k,"y":150}),
+            );
+        }
+        events.push(json!({"kind":"key_up","time_ms":1_101_600.0,"key_code":59}));
+
+        let input = provider_input(&[], &sidecar(events), 1_200_000);
+        input.validate().unwrap();
+        assert_whole_pairs(&input);
+        let plan = plan_rules(&input);
+        let has = |source| plan.moments.iter().any(|m| m.source == source);
+        assert!(has(MomentSource::Click), "{:?}", plan.moments);
+        assert!(has(MomentSource::Flare), "{:?}", plan.moments);
+    }
+
+    #[test]
+    fn thinned_typing_spans_the_recording_and_leaves_room_for_the_pointer() {
+        let mut events = Vec::new();
+        for i in 0..6000 {
+            key(&mut events, i as f64 * 100.0, 0);
+        }
+        for i in 0..6000 {
+            events.push(json!({"kind":"move","time_ms":i as f64 * 100.0 + 70.0,"x":1,"y":1}));
+        }
+        let input = provider_input(&[], &sidecar(events), 600_000);
+        assert_whole_pairs(&input);
+        let of = |kind: &str| -> Vec<f64> {
+            input
+                .interactions
+                .iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| e.time_ms)
+                .collect()
+        };
+        assert_eq!(input.interactions.len(), PROVIDER_EVENT_BUDGET);
+        assert_eq!(of("move").len(), PROVIDER_EVENT_BUDGET / 4);
+        assert!(*of("key_down").last().unwrap() > 590_000.0);
+        assert!(*of("move").last().unwrap() > 590_000.0);
+    }
+
+    #[test]
+    fn chords_survive_thinning() {
+        let mut events = Vec::new();
+        for i in 0..6000 {
+            key(&mut events, i as f64 * 100.0, 0);
+        }
+        // Control held around a C press, near the end.
+        events.push(json!({"kind":"key_down","time_ms":599_000.0,"key_code":59}));
+        key(&mut events, 599_200.5, 8);
+        events.push(json!({"kind":"key_up","time_ms":599_400.5,"key_code":59}));
+        let input = provider_input(&[], &sidecar(events), 700_000);
+        let codes = |code: f64| {
+            input
+                .interactions
+                .iter()
+                .filter(|e| e.key_code == Some(code))
+                .count()
+        };
+        assert_eq!((codes(59.0), codes(8.0)), (2, 2));
+    }
+
+    #[test]
+    fn too_many_clicks_are_sampled_as_pairs_from_the_whole_recording() {
+        let mut events = Vec::new();
+        for i in 0..6000 {
+            let t = i as f64 * 100.0;
+            events.push(json!({"kind":"down","time_ms":t,"button":1,"x":1,"y":1}));
+            events.push(json!({"kind":"up","time_ms":t + 50.0,"button":1,"x":1,"y":1}));
+        }
+        let input = provider_input(&[], &sidecar(events), 600_000);
+        input.validate().unwrap();
+        assert_whole_pairs(&input);
+        assert_eq!(input.interactions.len(), PROVIDER_EVENT_BUDGET);
+        assert!(input.interactions.last().unwrap().time_ms > 590_000.0);
+    }
+
+    #[test]
+    fn one_move_over_the_budget_drops_only_one() {
+        let events: Vec<Value> = (0..=PROVIDER_EVENT_BUDGET)
+            .map(|i| json!({"kind":"move","time_ms":i as f64,"x":1,"y":1}))
+            .collect();
+        let input = provider_input(&[], &sidecar(events), 20_000);
+        assert_eq!(input.interactions.len(), PROVIDER_EVENT_BUDGET);
     }
 
     #[test]

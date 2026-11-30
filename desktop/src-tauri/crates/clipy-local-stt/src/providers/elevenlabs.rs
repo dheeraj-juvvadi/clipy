@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::http::{client, file_part, request_json};
 use super::{engine_name, AudioInput};
-use crate::chunking::{group_words_into_segments, to_timeline, TimedWord};
+use crate::chunking::{group_words_into_segments, to_timeline_within, TimedWord};
 use crate::error::{ProviderError, Result};
 use crate::util::join_url;
 use crate::Transcript;
@@ -70,7 +70,7 @@ pub(crate) fn transcribe(
         })
         .collect();
     Ok(Transcript {
-        segments: to_timeline(group_words_into_segments(&words, " ")),
+        segments: to_timeline_within(group_words_into_segments(&words, " "), input.duration_sec()),
         engine: engine_name(PROVIDER, Some(model)),
         language: parsed.language_code,
         gaps: Vec::new(),

@@ -23,12 +23,16 @@ import AreaSelect from "./routes/AreaSelect";
 import NativeStudio from "./routes/NativeStudio";
 import Onboarding from "./routes/Onboarding";
 import WhatsNew from "./routes/WhatsNew";
+import SettingsWindow from "./routes/SettingsWindow";
 import Notes from "./routes/Notes";
 import ClipboardHistory from "./routes/ClipboardHistory";
+import PasteFallback from "./routes/PasteFallback";
+import LearnedToast from "./routes/LearnedToast";
 import ScreenshotEditor from "./routes/ScreenshotEditor";
 import Viewer from "./routes/Viewer";
 import CursorTarget from "./routes/CursorTarget";
 import CursorTrail from "./routes/CursorTrail";
+import DictationPill from "./routes/DictationPill";
 import { LOCAL_EDITION } from "./lib/edition";
 import LocalEditionGate from "./edition-local/LocalEditionGate";
 import FirstLaunchUpdate from "./components/FirstLaunchUpdate";
@@ -81,10 +85,14 @@ function AppRoutes() {
     hash === "#window-select" ||
     hash === "#cursor-target" ||
     hash === "#cursor-trail" ||
+    hash === "#dictation-pill" ||
     hash === "#onboarding" ||
     hash.startsWith("#whats-new") ||
+    hash.startsWith("#settings") ||
     hash === "#notes" ||
     hash === "#clipboard" ||
+    hash === "#paste-fallback" ||
+    hash === "#dictionary-toast" ||
     hash === "#screenshot-editor" ||
     hash.startsWith("#viewer") ||
     hash.startsWith("#studio");
@@ -179,10 +187,14 @@ function AppRoutes() {
   if (hash === "#area-select") return <AreaSelect />;
   if (hash === "#cursor-target") return <CursorTarget />;
   if (hash === "#cursor-trail") return <CursorTrail />;
+  if (hash === "#dictation-pill") return <DictationPill />;
   if (hash === "#onboarding") return <Onboarding />;
   if (hash.startsWith("#whats-new")) return <WhatsNew />;
+  if (hash.startsWith("#settings")) return <SettingsWindow />;
   if (hash === "#notes") return <Notes />;
   if (hash === "#clipboard") return <ClipboardHistory />;
+  if (hash === "#paste-fallback") return <PasteFallback />;
+  if (hash === "#dictionary-toast") return <LearnedToast />;
   if (hash === "#screenshot-editor") return <ScreenshotEditor />;
   if (hash.startsWith("#viewer")) return <Viewer />;
   if (hash.startsWith("#studio")) return <NativeStudio />;

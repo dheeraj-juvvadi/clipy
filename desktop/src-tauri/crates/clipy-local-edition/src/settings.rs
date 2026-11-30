@@ -953,6 +953,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // Use the same variants for iteration and the exhaustive match so the
+    // compiler flags any variant missing from the tests.
+    macro_rules! all_variants {
+        ($enum:ident: $($variant:ident),+ $(,)?) => {
+            impl $enum {
+                const ALL: &'static [Self] = &[$(Self::$variant),+];
+            }
+            const _: fn($enum) = |value| match value {
+                $($enum::$variant)|+ => (),
+            };
+        };
+    }
+
+    all_variants!(Platform: Mac, Windows, Other);
+    all_variants!(TranscriptionKind:
+        Apple, Local, OpenAi, Groq, Deepgram, AssemblyAi, ElevenLabs, Gemini, None,
+    );
+
     fn save(value: Value) -> SaveLocalSettingsRequest {
         serde_json::from_value(value).unwrap()
     }
@@ -1000,17 +1018,7 @@ mod tests {
                 assert_eq!(p.id(), id);
             }
         }
-        for kind in [
-            TranscriptionKind::Apple,
-            TranscriptionKind::Local,
-            TranscriptionKind::OpenAi,
-            TranscriptionKind::Groq,
-            TranscriptionKind::Deepgram,
-            TranscriptionKind::AssemblyAi,
-            TranscriptionKind::ElevenLabs,
-            TranscriptionKind::Gemini,
-            TranscriptionKind::None,
-        ] {
+        for &kind in TranscriptionKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.id()));
         }
         for model in LocalModelId::ALL {
@@ -1262,6 +1270,37 @@ mod tests {
         );
         let round = StoredSettings::from_value(Some(&win.to_value()), Platform::Windows);
         assert_eq!(round, win);
+    }
+
+    fn settings_with_kind(kind: TranscriptionKind) -> StoredSettings {
+        StoredSettings {
+            model: StoredModel {
+                preset: ModelPreset::Custom,
+                model: Some("cue-model".into()),
+                base_url: Some("https://cues.test/v1".into()),
+            },
+            transcription: StoredTranscription {
+                kind,
+                local_model: (kind == TranscriptionKind::Local)
+                    .then_some(LocalModelId::Multilingual),
+                model: kind.is_provider().then(|| "speech-model".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn stored_settings_round_trip_for_every_kind_and_platform() {
+        for &platform in Platform::ALL {
+            for &kind in TranscriptionKind::ALL {
+                let settings = settings_with_kind(kind);
+                let loaded = StoredSettings::from_value(Some(&settings.to_value()), platform);
+                let mut expected = settings;
+                if !kind.allowed_on(platform) {
+                    expected.transcription = StoredTranscription::default_for(platform);
+                }
+                assert_eq!(loaded, expected, "{kind:?} on {platform:?}");
+            }
+        }
     }
 
     #[test]

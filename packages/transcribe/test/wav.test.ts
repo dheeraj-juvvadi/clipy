@@ -161,6 +161,60 @@ describe("readWavInfo", () => {
     const path = writeFile(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), chunk("LIST", Buffer.from("INFO", "ascii"))));
     await expect(readWavInfo(path)).rejects.toThrow(`${path} has no PCM data chunk`);
   });
+
+  it("skips metadata chunks larger than 64 KiB before data, including odd-sized pad bytes", async () => {
+    const bext = chunk("bext", Buffer.alloc(65_537, 0x41)); // odd: 1 pad byte
+    const path = writeFile(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), bext, chunk("data", pcm(3_200))));
+    const info = await readWavInfo(path);
+    // 12 (RIFF) + 24 (fmt) + 8 + 65_537 + 1 (bext) + 8 (data header)
+    expect(info.dataOffset).toBe(65_590);
+    expect(info.dataBytes).toBe(3_200);
+    expect(info.durationSec).toBeCloseTo(0.1, 10);
+  });
+
+  it("reads fmt when it straddles or appears past the 64 KiB mark", async () => {
+    const straddle = writeFile(riff(chunk("JUNK", Buffer.alloc(65_504)), chunk("fmt ", fmtBody(16_000, 1, 16)), chunk("data", pcm(3_200))));
+    expect(await readWavInfo(straddle)).toMatchObject({
+      sampleRate: 16_000,
+      channels: 1,
+      bitsPerSample: 16,
+      dataOffset: 65_556,
+      dataBytes: 3_200,
+    });
+
+    const after = writeFile(riff(chunk("JUNK", Buffer.alloc(70_000)), chunk("fmt ", fmtBody(48_000, 2, 16)), chunk("data", pcm(96_000))));
+    expect(await readWavInfo(after)).toMatchObject({
+      sampleRate: 48_000,
+      channels: 2,
+      bitsPerSample: 16,
+      dataOffset: 70_052,
+      dataBytes: 96_000,
+      durationSec: 0.5,
+    });
+  });
+
+  it.each([4, 12])("rejects non-byte-aligned bitsPerSample (%i)", async (bits) => {
+    const body = Buffer.alloc(16);
+    body.writeUInt16LE(1, 0);
+    body.writeUInt16LE(1, 2);
+    body.writeUInt32LE(16_000, 4);
+    body.writeUInt32LE(16_000, 8);
+    body.writeUInt16LE(1, 12);
+    body.writeUInt16LE(bits, 14);
+    const path = writeFile(riff(chunk("fmt ", body), chunk("data", pcm(32))));
+    await expect(readWavInfo(path)).rejects.toThrow(/invalid WAV format information/i);
+  });
+
+  it("rejects malformed or truncated chunks past 64 KiB safely", async () => {
+    const truncatedHeader = writeFile(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), chunk("JUNK", Buffer.alloc(65_536)), Buffer.from("data", "ascii")));
+    await expect(readWavInfo(truncatedHeader)).rejects.toThrow(/no PCM data chunk/i);
+
+    const oversizedMeta = writeFile(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), chunk("JUNK", Buffer.alloc(65_536)), chunk("LIST", Buffer.alloc(16), 0xffff_ffff)));
+    await expect(readWavInfo(oversizedMeta)).rejects.toThrow(/no PCM data chunk/i);
+
+    const truncatedFmt = writeFile(riff(chunk("JUNK", Buffer.alloc(65_536)), chunk("fmt ", fmtBody(16_000, 1, 16).subarray(0, 10), 16)));
+    await expect(readWavInfo(truncatedFmt)).rejects.toThrow(/incomplete WAV format chunk/i);
+  });
 });
 
 describe("readWavSlice", () => {
@@ -185,6 +239,14 @@ describe("readWavSlice", () => {
     expect(info.dataOffset).toBe(58);
     const slice = await readWavSlice(path, info, 0.5, 0.25);
     expect(slice.subarray(44)).toEqual(audio.subarray(16_000, 24_000));
+  });
+
+  it("reads from a data chunk moved past 64 KiB by metadata", async () => {
+    const junk = chunk("JUNK", Buffer.alloc(70_000));
+    const { path, info } = await setup(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), junk, chunk("data", audio)));
+    expect(info.dataOffset).toBe(70_052);
+    const slice = await readWavSlice(path, info, 0.25, 0.5);
+    expect(slice.subarray(44)).toEqual(audio.subarray(8_000, 24_000));
   });
 
   it("stops at the end of the audio when the range runs past it", async () => {

@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "build": {
-    "beforeDevCommand": "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs && pnpm run dev",
-    "beforeBuildCommand": "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs && pnpm run build"
+    "beforeDevCommand": "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs && node scripts/stage-sherpa-onnx.mjs && pnpm run dev",
+    "beforeBuildCommand": "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs && node scripts/stage-sherpa-onnx.mjs && pnpm run build"
   },
   "bundle": {
     "resources": {
       "ffmpeg-bin/*.dll": "./",
+      "sherpa-bin/*.dll": "./",
       "segmentation/*": "segmentation/"
     }
   }

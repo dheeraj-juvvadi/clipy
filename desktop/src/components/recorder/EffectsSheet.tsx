@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslations } from "use-intl";
 import { auroraBackground, dunesBackground, studioBackground } from "../../assets/backgrounds";
 import {
@@ -77,6 +77,7 @@ export function EffectsSheet({
 }) {
   const t = useTranslations("desktop.effects");
   const tSettings = useTranslations("desktop.settings");
+  const panelId = useId();
   const [tab, setTab] = useState<EffectsTab>("backgrounds");
   const [effects, setEffects] = useState<CameraEffects>(DEFAULT_CAMERA_EFFECTS);
   const [busy, setBusy] = useState(false);
@@ -185,6 +186,8 @@ export function EffectsSheet({
     <div className="clipy-sheet">
       <ScreenHeader title={t("title")} onBack={onBack} />
       <Tabs
+        panelId={panelId}
+        label={t("title")}
         tabs={[
           { value: "backgrounds", label: t("tabs.backgrounds") },
           { value: "frames", label: t("tabs.frames") },
@@ -193,7 +196,7 @@ export function EffectsSheet({
         value={tab}
         onChange={setTab}
       />
-      <div className="clipy-scroll">
+      <div id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${tab}`} className="clipy-scroll">
         {!cameraOn && tab !== "camera" && (
           <p className="px-5 pt-3 text-[12px] leading-snug text-ink-secondary">
             {t("cameraOff")}

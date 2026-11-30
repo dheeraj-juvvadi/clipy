@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1
+    },
+    "model": {
+      "description": "Model provider for spoken cues. Omit or set to null to use rules only.",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "openrouter",
+                "openai",
+                "gemini",
+                "groq",
+                "ollama",
+                "lmstudio",
+                "custom"
+              ]
+            },
+            "apiKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "baseUrl": {
+              "type": "string",
+              "description": "An HTTP or HTTPS endpoint URL."
+            }
+          },
+          "required": [
+            "preset"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "transcription": {
+      "description": "How recordings are transcribed. Defaults to the english-fast local model.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "none"
+            },
+            "language": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "local"
+            },
+            "model": {
+              "type": "string",
+              "enum": [
+                "english-fast",
+                "multilingual"
+              ]
+            },
+            "language": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "openai",
+                "groq"
+              ]
+            },
+            "apiKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "language": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "apiKey"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "openai-compatible"
+            },
+            "baseUrl": {
+              "type": "string",
+              "description": "An HTTP or HTTPS endpoint URL."
+            },
+            "apiKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "language": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "baseUrl",
+            "model"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "deepgram",
+                "assemblyai",
+                "elevenlabs",
+                "gemini",
+                "revai"
+              ]
+            },
+            "apiKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "language": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "apiKey"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": {},
+  "$id": "https://raw.githubusercontent.com/clipy-recorder/clipy/main/packages/config/config.schema.json",
+  "title": "Clipy Local settings",
+  "description": "Model provider and transcription settings for Clipy Local recordings."
+}

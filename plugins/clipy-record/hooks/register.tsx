@@ -220,10 +220,28 @@ async function sendLink($: $, id: string): Promise<void> {
   submitOrSay($, cloudPrompt(id), `https://clipy.online/video/${id}`)
 }
 
-/** Sends the prompt; if Claude Code refuses it, the band says so and where the recording is. */
+// Counts the prompts handed to Claude, so a late refusal can tell whether it is still the newest.
+let submissions = 0
+
+/**
+ * Sends the prompt; if Claude Code refuses it, the band says so and where the recording is.
+ * Claude Code can hold a prompt and drop it much later, after another take has started or
+ * finished: that refusal never touches the newer take, and says where its recording is in a toast.
+ */
 export function submitOrSay($: $, text: string, where: string): void {
-  const notSent = (why: string) =>
-    fail($, `The recording is ready but could not be sent to Claude (${why}).`, `Paste this into the prompt: ${where}`)
+  const mine = ++submissions
+  const notSent = async (why: string) => {
+    const error = `The recording is ready but could not be sent to Claude (${why}).`
+    const hint = `Paste this into the prompt: ${where}`
+    // Checked and written in one update, so a Record pressed meanwhile wins.
+    let shown = false
+    await update($, recording, (st): RecordState => {
+      if (mine !== submissions || st.phase !== 'idle') return st
+      shown = true
+      return { ...IDLE, error, hint }
+    })
+    if (!shown) $.ui.toast(`An earlier recording could not be sent to Claude (${why}). ${hint}`)
+  }
   void $.prompt.submit({ text }).then(
     async result => {
       if (result.drop) await notSent(result.drop)
@@ -292,7 +310,6 @@ async function finishedInApp($: $, options: PluginOptions, arec: string | null, 
 }
 
 const LOST_CONTACT = "Can't reach Clipy to check on the recording"
-let statusFails = 0
 
 /** The app quit or crashed mid-take: clear the CLI's session so Record works again, and say so. */
 async function appDied($: $, options: PluginOptions): Promise<void> {
@@ -306,7 +323,9 @@ async function appDied($: $, options: PluginOptions): Promise<void> {
 /** Every second the timer; every few, whether the app still records. */
 function watch($: $, options: PluginOptions): void {
   if (stopWatching) return
-  statusFails = 0
+  let statusFails = 0
+  let consecutiveDead = 0
+  let active = true
   let n = 0
   const timer = $.clock.every(1000, () => {
     n += 1
@@ -322,7 +341,9 @@ function watch($: $, options: PluginOptions): void {
         const { json, error } = parse(run)
         const state = json?.state
         const now = await read($, recording)
-        if (now.phase !== 'recording') return
+        if (!active || now.phase !== 'recording') return
+        const dead = run.exitCode === 0 && state === 'dead'
+        consecutiveDead = dead ? consecutiveDead + 1 : 0
         if (state === 'ended' || state === 'none') {
           statusFails = 0
           await finishedInApp($, options, now.arec, now.upload === true)
@@ -331,10 +352,10 @@ function watch($: $, options: PluginOptions): void {
           if (now.error?.startsWith(LOST_CONTACT)) {
             await update($, recording, (st): RecordState => (st.phase === 'recording' ? { ...st, error: null } : st))
           }
-        } else if (state === 'dead') {
+        } else if (dead) {
           // Once could be a blip while the app is busy; twice in a row, it is gone.
           statusFails += 1
-          if (statusFails >= 2) await appDied($, options)
+          if (consecutiveDead >= 2) await appDied($, options)
         } else {
           statusFails += 1
           if (statusFails >= STATUS_FAILS_BEFORE_ERROR) {
@@ -345,6 +366,8 @@ function watch($: $, options: PluginOptions): void {
           }
         }
       } catch (e) {
+        if (!active) return
+        consecutiveDead = 0
         statusFails += 1
         if (statusFails >= STATUS_FAILS_BEFORE_ERROR) {
           const why = e instanceof Error ? e.message : String(e)
@@ -357,7 +380,10 @@ function watch($: $, options: PluginOptions): void {
       }
     })()
   })
-  stopWatching = timer.cancel
+  stopWatching = () => {
+    active = false
+    timer.cancel()
+  }
 }
 
 async function start($: $, options: PluginOptions): Promise<void> {

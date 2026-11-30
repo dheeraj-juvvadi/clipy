@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Keep the marketplace install paths and plugin metadata in sync.
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -27,11 +27,15 @@ for (const plugin of marketplace.plugins) {
   });
 }
 
-test("every plugin folder is listed exactly once in the marketplace", () => {
+test("every Claude plugin folder is listed exactly once in the marketplace", () => {
   const sources = marketplace.plugins.map((plugin) => resolve(root, plugin.source));
   const folders = readdirSync(join(root, "plugins"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
+    // Only Claude Code plugins belong in the marketplace. Other agents' extensions
+    // live in plugins/ too (e.g. gemini-watch, a Gemini CLI extension) but have no
+    // .claude-plugin/plugin.json and are not installed through the marketplace.
+    .filter((entry) => existsSync(join(root, "plugins", entry.name, ".claude-plugin", "plugin.json")))
     .map((entry) => join(root, "plugins", entry.name));
   assert.equal(new Set(sources).size, sources.length, "duplicate marketplace source folders");
-  assert.deepEqual(sources.sort(), folders.sort(), "marketplace sources must match the folders in plugins/");
+  assert.deepEqual(sources.sort(), folders.sort(), "marketplace sources must match the Claude plugin folders in plugins/");
 });

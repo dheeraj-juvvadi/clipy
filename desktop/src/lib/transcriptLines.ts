@@ -91,3 +91,111 @@ export function groupTranscriptLines(
   if (line) lines.push(line);
   return lines;
 }
+
+export interface TranscriptMatchRange {
+  /** Inclusive UTF-16 start offset in the line's original `text`. */
+  start: number;
+  /** Exclusive UTF-16 end offset in the line's original `text`. */
+  end: number;
+}
+
+export interface TranscriptSearchMatch extends TranscriptMatchRange {
+  /** Index into the grouped `lines` array. */
+  lineIndex: number;
+  /** Start timestamp of the matching line, for seeking. */
+  startMs: number;
+}
+
+const COMBINING_MARKS = /\p{Mn}/gu;
+
+/**
+ * Folds a string to lowercase with diacritics stripped, while tracking the
+ * original UTF-16 `[start, end)` span for each folded code unit so highlight
+ * ranges map back onto the unmodified text (including decomposed accents and
+ * surrogate pairs).
+ */
+function foldWithMap(text: string): { folded: string; starts: number[]; ends: number[] } {
+  let folded = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+
+  for (let offset = 0; offset < text.length; ) {
+    const codePoint = text.codePointAt(offset)!;
+    const width = codePoint > 0xffff ? 2 : 1;
+    const raw = text.slice(offset, offset + width);
+    const cleaned = raw.normalize("NFD").replace(COMBINING_MARKS, "").toLowerCase();
+
+    if (cleaned.length === 0) {
+      // A standalone combining mark extends the preceding base character's span.
+      if (ends.length > 0) {
+        const prevEnd = ends[ends.length - 1];
+        for (let i = ends.length - 1; i >= 0 && ends[i] === prevEnd; i--) {
+          ends[i] = offset + width;
+        }
+      }
+    } else {
+      for (let i = 0; i < cleaned.length; i++) {
+        folded += cleaned[i];
+        starts.push(offset);
+        ends.push(offset + width);
+      }
+    }
+
+    offset += width;
+  }
+
+  return { folded, starts, ends };
+}
+
+/**
+ * Finds every non-overlapping case- and accent-insensitive match of `query`
+ * inside `text`, returning UTF-16 `[start, end)` offsets in `text`.
+ */
+export function findTranscriptTextMatches(
+  text: string,
+  query: string
+): TranscriptMatchRange[] {
+  const trimmed = query.trim();
+  if (!trimmed || !text) return [];
+
+  const needle = trimmed.normalize("NFD").replace(COMBINING_MARKS, "").toLowerCase();
+  if (!needle) return [];
+
+  const { folded, starts, ends } = foldWithMap(text);
+  const ranges: TranscriptMatchRange[] = [];
+  let cursor = 0;
+
+  while (cursor <= folded.length - needle.length) {
+    const index = folded.indexOf(needle, cursor);
+    if (index < 0) break;
+    ranges.push({
+      start: starts[index],
+      end: ends[index + needle.length - 1],
+    });
+    cursor = index + needle.length;
+  }
+
+  return ranges;
+}
+
+/**
+ * Finds every match across all grouped transcript lines in reading order.
+ */
+export function findTranscriptMatches(
+  lines: readonly TranscriptLineSegment[],
+  query: string
+): TranscriptSearchMatch[] {
+  const matches: TranscriptSearchMatch[] = [];
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
+    for (const range of findTranscriptTextMatches(line.text, query)) {
+      matches.push({
+        lineIndex,
+        startMs: line.startMs,
+        start: range.start,
+        end: range.end,
+      });
+    }
+  }
+  return matches;
+}

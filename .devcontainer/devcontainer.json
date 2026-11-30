@@ -1,0 +1,14 @@
+{
+  "name": "Clipy Development",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "24",
+      "pnpmVersion": "none"
+    }
+  },
+  "containerEnv": {
+    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"
+  },
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y ffmpeg xvfb xauth libxtst6 python3 && corepack enable && pnpm install --frozen-lockfile"
+}

@@ -10,14 +10,24 @@ const Bunzip = createRequire(import.meta.url)("seek-bzip");
 const BLOCK = 512;
 const CHUNK = 64 * 1024;
 
-/** @param {number} fd */
-function compressedInput(fd) {
+class AbortedError extends Error {}
+
+/** @param {Int32Array | undefined} cancel */
+function checkAborted(cancel) {
+  if (cancel && Atomics.load(cancel, 0) !== 0) throw new AbortedError();
+}
+
+/** @param {number} fd @param {Int32Array | undefined} cancel */
+function compressedInput(fd, cancel) {
   const buffer = Buffer.allocUnsafe(CHUNK);
   let offset = 0;
   let length = 0;
+  let ticks = 0;
   return {
     readByte() {
+      if ((++ticks & 4095) === 0) checkAborted(cancel);
       if (offset === length) {
+        checkAborted(cancel);
         length = readSync(fd, buffer, 0, buffer.length, null);
         if (!length) throw new Error("Unexpected end of bzip2 input");
         offset = 0;
@@ -40,8 +50,9 @@ function tarString(bytes) {
 
 /** @typedef {{name: string, path: string, temp: string, sha256: string}} Member */
 
-/** @param {string} archivePath @param {Member[]} members */
-function extract(archivePath, members) {
+/** @param {string} archivePath @param {Member[]} members @param {Int32Array | undefined} cancel */
+function extract(archivePath, members, cancel) {
+  checkAborted(cancel);
   const wanted = new Map(members.map((m) => [m.name, m]));
   const found = new Set();
   let remaining = 0;
@@ -62,6 +73,7 @@ function extract(archivePath, members) {
     if (chunk.length % BLOCK !== 0) throw new Error("Incomplete tar block");
     let pos = 0;
     while (pos < chunk.length && !ended && !checksum) {
+      checkAborted(cancel);
       if (!remaining) {
         const header = chunk.subarray(pos, pos + BLOCK);
         pos += BLOCK;
@@ -118,13 +130,16 @@ function extract(archivePath, members) {
   try {
     const decoded = Buffer.allocUnsafe(CHUNK);
     let used = 0;
-    Bunzip.decode(compressedInput(fd), {
+    Bunzip.decode(compressedInput(fd, cancel), {
       /** @param {number} byte */
       writeByte(byte) {
         decoded[used++] = byte;
         if (used === decoded.length) {
+          checkAborted(cancel);
           consume(decoded);
           used = 0;
+        } else if ((used & 4095) === 0) {
+          checkAborted(cancel);
         }
       },
     });
@@ -132,6 +147,9 @@ function extract(archivePath, members) {
     if (checksum) return { checksum };
     if (remaining) throw new Error("Incomplete tar member");
     return { missing: members.filter((member) => !found.has(member.name)).map((member) => member.path) };
+  } catch (err) {
+    if (err instanceof AbortedError) return { aborted: true };
+    throw err;
   } finally {
     if (output) closeSync(output.fd);
     closeSync(fd);
@@ -139,4 +157,4 @@ function extract(archivePath, members) {
 }
 
 if (!parentPort) throw new Error("Archive extraction requires a worker thread");
-parentPort.postMessage(extract(workerData.archivePath, workerData.members));
+parentPort.postMessage(extract(workerData.archivePath, workerData.members, workerData.cancel));

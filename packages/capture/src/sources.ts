@@ -12,6 +12,14 @@ import type { Rect } from "./ffmpegArgs.js";
 export interface ScreenInfo extends Rect {
   name: string;
   primary?: boolean;
+  /**
+   * Where the OS itself listed this screen, before `primaryFirst` reordered
+   * the list. A backend addressed by index rather than by geometry -- ffmpeg's
+   * `ddagrab=output_idx=N` -- needs this, not the position in Clipy's
+   * `display:N` order. Absent when the screen did not come from an
+   * enumeration that has one.
+   */
+  deviceIndex?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -25,7 +33,7 @@ export interface ScreenInfo extends Rect {
 export function parseXrandrMonitors(text: string): ScreenInfo[] {
   const out: ScreenInfo[] = [];
   for (const line of text.split("\n")) {
-    const m = /^\s*(\d+):\s+([+*]*)(\S+)\s+(\d+)\/\d+x(\d+)\/\d+\+(-?\d+)\+(-?\d+)/.exec(line);
+    const m = /^\s*(\d+):\s+([+*]*)(\S+)\s+(\d+)\/\d+x(\d+)\/\d+([+-]\d+)([+-]\d+)/.exec(line);
     if (!m) continue;
     out.push({
       name: m[3],
@@ -77,15 +85,57 @@ export function parseWindowGeometry(text: string): (Rect & { viewable: boolean }
   return { x, y, width, height, viewable: /Map State:\s+IsViewable/.test(text) };
 }
 
+const XPROP_ESCAPES: Readonly<Record<string, number>> = { n: 0x0a, t: 0x09, r: 0x0d, b: 0x08, f: 0x0c, v: 0x0b, a: 0x07 };
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+const textBytes = new TextEncoder();
+
+/**
+ * A string as xprop prints it between quotes, decoded. xprop puts a
+ * backslash before `"` and `\`, writes control characters as C escapes
+ * (`\n`, `\t`), and writes every other byte it will not print as three octal
+ * digits. Outside a UTF-8 locale (LANG unset, as in Docker, CI and systemd
+ * services) that is every byte of a non-ASCII character: `café` comes out as
+ * `caf\303\251`. The bytes are put back together and read as UTF-8, or as
+ * Latin-1 (the encoding of a STRING property) when they are not valid UTF-8.
+ */
+export function decodeXpropString(value: string): string {
+  const bytes: number[] = [];
+  const chars = [...value];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === "\\" && i + 1 < chars.length) {
+      const octal = /^[0-3][0-7]{2}/.exec(chars.slice(i + 1, i + 4).join(""));
+      if (octal) {
+        bytes.push(parseInt(octal[0], 8));
+        i += 3;
+        continue;
+      }
+      const next = chars[++i];
+      const control = XPROP_ESCAPES[next];
+      if (control !== undefined) bytes.push(control);
+      else bytes.push(...textBytes.encode(next));
+      continue;
+    }
+    bytes.push(...textBytes.encode(ch));
+  }
+  const buf = Uint8Array.from(bytes);
+  try {
+    return utf8.decode(buf);
+  } catch {
+    return Buffer.from(buf).toString("latin1");
+  }
+}
+
 /** `xprop -id <id> _NET_WM_NAME WM_NAME WM_CLASS`: title and owning app. */
 export function parseWindowProps(text: string): { title: string; app: string } {
   const quoted = (re: RegExp) => {
     const m = re.exec(text);
-    return m ? m[1].replace(/\\"/g, '"') : "";
+    return m ? decodeXpropString(m[1]) : "";
   };
-  const title = quoted(/_NET_WM_NAME\([^)]*\) = "((?:[^"\\]|\\.)*)"/) || quoted(/WM_NAME\([^)]*\) = "((?:[^"\\]|\\.)*)"/);
+  // Anchored: an unanchored WM_NAME also matches inside _NET_WM_NAME and re-reads an empty one.
+  const title = quoted(/^_NET_WM_NAME\([^)]*\) = "((?:[^"\\]|\\.)*)"/m) || quoted(/^WM_NAME\([^)]*\) = "((?:[^"\\]|\\.)*)"/m);
   const cls = /WM_CLASS\([^)]*\) = "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"/.exec(text);
-  return { title, app: cls ? cls[2] : "" };
+  return { title, app: cls ? decodeXpropString(cls[2]) : "" };
 }
 
 /** The X display's monitors, or the whole screen as one display. */
@@ -125,6 +175,43 @@ async function linuxWindows(xDisplay: string, run: Runner, env: NodeJS.ProcessEn
   return out;
 }
 
+/** Monitor source names from `pactl list short sources`. */
+export function parsePactlMonitors(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const name = trimmed.split(/\s+/)[1];
+    if (name && name.endsWith(".monitor")) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * The `.monitor` source name for the default PulseAudio / PipeWire sink, or null
+ * when `pactl` is unavailable or no default sink is configured.
+ */
+export async function defaultSinkMonitor(run: Runner = realRunner, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  const direct = await run("pactl", ["get-default-sink"], env);
+  const sinkFromDirect = direct.status === 0 ? direct.stdout.trim() : "";
+  if (sinkFromDirect) {
+    return sinkFromDirect.endsWith(".monitor") ? sinkFromDirect : `${sinkFromDirect}.monitor`;
+  }
+  // PulseAudio < 14 has no `get-default-sink` subcommand; fall back to `pactl info`.
+  const info = await run("pactl", ["info"], env);
+  if (info.status !== 0) return null;
+  const m = /^Default Sink:[ \t]*(.+)$/m.exec(info.stdout);
+  const sinkFromInfo = m ? m[1].trim() : "";
+  if (!sinkFromInfo) return null;
+  return sinkFromInfo.endsWith(".monitor") ? sinkFromInfo : `${sinkFromInfo}.monitor`;
+}
+
+/** PulseAudio / PipeWire monitor sources for recording system audio on Linux. */
+export async function listSystemAudioSources(run: Runner = realRunner, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  const r = await run("pactl", ["list", "short", "sources"], env);
+  return r.status === 0 ? parsePactlMonitors(r.stdout) : [];
+}
+
 // ---------------------------------------------------------------------------
 // macOS
 // ---------------------------------------------------------------------------
@@ -158,6 +245,26 @@ export function avfoundationScreens(devices: AvfoundationDevices): { index: numb
     .sort((a, b) => a.screen - b.screen);
 }
 
+/**
+ * The avfoundation audio device for `startCapture({ microphone })`, as the
+ * index string ffmpeg takes. In order: an exact name, a listed device index
+ * ("1" is the device at index 1, even when an earlier name contains "1"),
+ * then part of a name. A number ffmpeg did not list is passed through as-is.
+ */
+export function pickAvfoundationMicrophone(microphone: string, audio: AvfoundationDevices["audio"] | undefined): string {
+  const want = microphone.toLowerCase();
+  const devices = audio ?? [];
+  const isIndex = /^\d+$/.test(microphone);
+  const match =
+    devices.find((d) => d.name.toLowerCase() === want) ??
+    (isIndex ? devices.find((d) => d.index === Number(microphone)) : undefined) ??
+    devices.find((d) => d.name.toLowerCase().includes(want));
+  if (match) return String(match.index);
+  if (isIndex) return microphone;
+  const names = devices.map((d) => `"${d.name}"`).join(", ") || "none listed";
+  throw new Error(`no microphone named "${microphone}" (available: ${names})`);
+}
+
 export async function listAvfoundation(run: Runner = realRunner, env: NodeJS.ProcessEnv = process.env): Promise<AvfoundationDevices | null> {
   const ffmpeg = ffmpegPath("darwin", env);
   if (!ffmpeg) return null;
@@ -175,16 +282,27 @@ export function parseDshowAudioDevices(text: string): string[] {
   const out: string[] = [];
   let legacyAudio = false;
   for (const line of text.split(/\r?\n/)) {
-    if (/DirectShow audio devices/i.test(line)) legacyAudio = true;
-    else if (/DirectShow video devices/i.test(line)) legacyAudio = false;
-    if (/Alternative name/i.test(line)) continue;
-    const tagged = /\]\s+"(.+)"\s+\(([^()]+)\)\s*$/.exec(line);
+    // Strip the `[dshow @ ...]` prefix once so words inside a quoted device name
+    // are never mistaken for DirectShow headers or "Alternative name" aliases.
+    const prefix = /^\s*\[[^\]]+\]\s+(.*)$/.exec(line);
+    if (!prefix) continue;
+    const body = prefix[1];
+    if (/^DirectShow audio devices\b/i.test(body)) {
+      legacyAudio = true;
+      continue;
+    }
+    if (/^DirectShow video devices\b/i.test(body)) {
+      legacyAudio = false;
+      continue;
+    }
+    if (/^Alternative name\b/i.test(body)) continue;
+    const tagged = /^"(.+)"\s+\(([^()]+)\)\s*$/.exec(body);
     if (tagged) {
       const types = tagged[2].split(",").map((t) => t.trim().toLowerCase());
       if (types.includes("audio")) out.push(tagged[1]);
       continue;
     }
-    const legacy = /\]\s+"(.+)"\s*$/.exec(line);
+    const legacy = /^"(.+)"\s*$/.exec(body);
     if (legacy && legacyAudio) out.push(legacy[1]);
   }
   return out;
@@ -202,6 +320,7 @@ export function parseScreensLine(text: string): ScreenInfo[] {
         .map((s, i) => ({
           name: typeof s.name === "string" && s.name ? s.name : `Display ${i + 1}`,
           primary: s.primary === true,
+          deviceIndex: i,
           x: Number(s.x) || 0,
           y: Number(s.y) || 0,
           width: Number(s.width) || 0,
@@ -225,6 +344,19 @@ export async function windowsScreens(run: Runner = realRunner, env: NodeJS.Proce
 export function primaryFirst(screens: ScreenInfo[]): ScreenInfo[] {
   const i = screens.findIndex((s) => s.primary);
   return i > 0 ? [screens[i], ...screens.filter((_, j) => j !== i)] : screens;
+}
+
+/**
+ * The index the OS gave the screen at `position` of a `primaryFirst` list.
+ *
+ * `display:N` counts the main display first, so a position in that list is
+ * not the number the OS knows the screen by, and a backend selected by index
+ * (`ddagrab=output_idx=N`) would otherwise capture a different monitor than
+ * the one asked for. Falls back to `position` when the screens carry no
+ * enumeration index.
+ */
+export function deviceIndexFor(screens: ScreenInfo[], position: number): number {
+  return screens[position]?.deviceIndex ?? position;
 }
 
 export async function listDshowAudio(run: Runner = realRunner, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {

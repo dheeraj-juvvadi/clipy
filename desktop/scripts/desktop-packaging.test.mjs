@@ -24,7 +24,11 @@ test("Windows adds DLLs beside the executable and stages before Rust dev/build",
   const config = readConfig("tauri.windows.conf.json");
   assert.equal(config.bundle.resources["ffmpeg-bin/*.dll"], "./");
   assert.equal(config.bundle.resources["segmentation/*"], "segmentation/");
-  const stage = "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs";
+  // On-device transcription (Settings → Transcription, Dictate) is in the
+  // official Windows app too, so it ships the verified sherpa-onnx DLLs.
+  assert.equal(config.bundle.resources["sherpa-bin/*.dll"], "./");
+  const stage =
+    "node scripts/stage-ffmpeg-dlls.mjs && node scripts/stage-segmentation-assets.mjs && node scripts/stage-sherpa-onnx.mjs";
   assert.equal(config.build.beforeBuildCommand, `${stage} && pnpm run build`);
   assert.equal(config.build.beforeDevCommand, `${stage} && pnpm run dev`);
   assert.equal(config.build.beforeBundleCommand, undefined);

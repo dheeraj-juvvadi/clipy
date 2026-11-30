@@ -46,6 +46,21 @@ export const PROVIDER_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
  */
 export const PROVIDER_ANSWER_WAIT_MS = 20 * 60 * 1000;
 
+const MAX_RETRY_WAIT_MS = 30_000;
+
+export function retryAfterMs(header: string | null, now: number): number {
+  const value = header?.trim() ?? "";
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, MAX_RETRY_WAIT_MS);
+
+  // HTTP dates start with a weekday. Date.parse alone also accepts "-1" and "1.5".
+  if (/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[, ]/.test(value) && /\d{2}:\d{2}:\d{2}/.test(value)) {
+    // The older asctime form omits the zone but still denotes GMT.
+    const at = Date.parse(value.endsWith(" GMT") ? value : `${value} GMT`);
+    if (Number.isFinite(at)) return Math.min(Math.max(0, at - now), MAX_RETRY_WAIT_MS);
+  }
+  return 1000;
+}
+
 export interface RequestTiming {
   idleMs?: number;
   answerWaitMs?: number;
@@ -75,11 +90,18 @@ async function bodyBytes(url: string, init: RequestInit): Promise<{ bytes: Uint8
   if (body === undefined || body === null) return null;
   if (body instanceof Uint8Array) return { bytes: body, contentType: null };
   if (typeof body === "string") return { bytes: Buffer.from(body, "utf8"), contentType: "text/plain;charset=UTF-8" };
-  const r = new Request(url, { method: init.method ?? "POST", body });
+  const r = new Request(url, { method: init.method ?? "POST", body, duplex: "half" });
   return { bytes: new Uint8Array(await r.arrayBuffer()), contentType: r.headers.get("content-type") };
 }
 
-async function send(provider: string, url: string, init: RequestInit, signal: AbortSignal | undefined, options: RequestOptions): Promise<Sent> {
+async function sendOnce(
+  provider: string,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal | undefined,
+  options: RequestOptions,
+  encodedBody: ReturnType<typeof bodyBytes>,
+): Promise<Sent> {
   const idleMs = options.idleMs ?? PROVIDER_IDLE_TIMEOUT_MS;
   const answerWaitMs = options.answerWaitMs ?? PROVIDER_ANSWER_WAIT_MS;
   const onUploadProgress = options.onUploadProgress;
@@ -112,8 +134,13 @@ async function send(provider: string, url: string, init: RequestInit, signal: Ab
 
   let res: Response;
   try {
-    const body = await bodyBytes(url, init);
-    let finalInit: RequestInit & { duplex?: "half" } = { ...init, redirect: "error", signal: combined };
+    const body = await encodedBody;
+    // Keys travel in headers, never as cookies or URL credentials, so no
+    // credentials mode is needed. "omit" also matters: with credentials on,
+    // Node's fetch (undici 7.21+, Node 24.14) answers a 401 to a streamed
+    // upload with a network error, which would hide the "check the API key"
+    // message behind "could not be reached".
+    let finalInit: RequestInit & { duplex?: "half" } = { ...init, credentials: "omit", redirect: "error", signal: combined };
     if (body) {
       // Streamed in slices so a slow upload that is still moving is not cut
       // off; once it has all gone, the provider gets the longer answer wait.
@@ -138,7 +165,13 @@ async function send(provider: string, url: string, init: RequestInit, signal: Ab
       finalInit = { ...finalInit, headers, body: stream, duplex: "half" };
     }
     res = await fetch(url, finalInit);
-    bump();
+    if (res.ok) {
+      bump();
+    } else {
+      // A refusal can arrive mid-upload. Stop both streams before starting the wait.
+      clock.abort();
+      done();
+    }
   } catch (err) {
     done();
     const timedOut = timeoutError();
@@ -147,13 +180,19 @@ async function send(provider: string, url: string, init: RequestInit, signal: Ab
     const code = (err as { cause?: { code?: string } }).cause?.code;
     throw new ProviderError(provider, undefined, code ? `network error (${code})` : "the provider could not be reached");
   }
-  if (!res.ok) {
-    done();
-    // Drain without reading the body into any message.
-    await res.body?.cancel().catch(() => undefined);
-    throw new ProviderError(provider, res.status);
-  }
   return { res, timeoutError, bump, done };
+}
+
+async function send(provider: string, url: string, init: RequestInit, signal: AbortSignal | undefined, options: RequestOptions): Promise<Sent> {
+  // Encode once, including the multipart boundary. Each attempt streams the same bytes from offset zero.
+  const encodedBody = bodyBytes(url, init);
+  for (let attempt = 1; ; attempt++) {
+    const sent = await sendOnce(provider, url, init, signal, options, encodedBody);
+    const { res } = sent;
+    if (res.ok) return sent;
+    if (attempt === 2 || (res.status !== 429 && res.status !== 503)) throw new ProviderError(provider, res.status);
+    await sleep(retryAfterMs(res.headers.get("retry-after"), Date.now()), signal);
+  }
 }
 
 /**
@@ -227,6 +266,40 @@ export async function requestJson<T = unknown>(
     return JSON.parse(text) as T;
   } catch {
     throw new ProviderError(provider, res.status, "the answer was not valid JSON");
+  }
+}
+
+/** Consecutive transient poll errors tolerated before abandoning an async job. */
+export const MAX_POLL_FAILURES = 5;
+
+export function isTransientProviderError(err: unknown): boolean {
+  if (!(err instanceof ProviderError)) return false;
+  if (err.status === undefined) return true;
+  return err.status === 408 || err.status === 429 || (err.status >= 500 && err.status < 600);
+}
+
+/**
+ * Run one job-status poll. Resets `failures.count` on success; on a transient
+ * failure within `maxFailures` (while `signal` has not aborted), returns `null`
+ * so the caller can try again on the next tick.
+ */
+export async function tryPollJson<T = unknown>(
+  provider: string,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal | undefined,
+  failures: { count: number },
+  maxFailures: number = MAX_POLL_FAILURES,
+): Promise<T | null> {
+  try {
+    const data = await requestJson<T>(provider, url, init, signal);
+    failures.count = 0;
+    return data;
+  } catch (err) {
+    if (!signal?.aborted && isTransientProviderError(err) && ++failures.count < maxFailures) {
+      return null;
+    }
+    throw err;
   }
 }
 

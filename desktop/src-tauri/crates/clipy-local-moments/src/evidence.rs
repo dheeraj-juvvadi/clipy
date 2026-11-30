@@ -521,10 +521,19 @@ fn parse_click_elements(elements: &[ClickElement]) -> Vec<Label> {
 }
 
 fn click_label_at(elements: &[Label], t_ms: f64) -> Option<&[u16]> {
-    elements
-        .iter()
-        .find(|e| (e.time_ms - t_ms).abs() <= 50.0 && e.units.is_some())
-        .and_then(|e| e.units.as_deref())
+    let mut fallback = None;
+    for element in elements {
+        let Some(units) = element.units.as_deref() else {
+            continue;
+        };
+        if element.time_ms == t_ms {
+            return Some(units);
+        }
+        if fallback.is_none() && (element.time_ms - t_ms).abs() <= 50.0 {
+            fallback = Some(units);
+        }
+    }
+    fallback
 }
 
 fn cluster_clicks(events: &[&InteractionEvent], elements: &[Label]) -> Vec<ClickCluster> {
@@ -550,6 +559,12 @@ fn cluster_clicks(events: &[&InteractionEvent], elements: &[Label]) -> Vec<Click
                 && same_label
             {
                 last.count += 1;
+                if last_units.is_none() {
+                    if let Some(units) = units {
+                        last.label = Some(String::from_utf16_lossy(units));
+                        last_units = Some(units);
+                    }
+                }
                 continue;
             }
         }
@@ -759,6 +774,49 @@ fn scroll_bursts(events: &[&InteractionEvent], geometry: &Geometry) -> Vec<Json>
         .collect()
 }
 
+#[cfg(test)]
+mod click_cluster_tests {
+    use super::{cluster_clicks, parse_click_elements};
+    use crate::input::{ClickElement, InteractionEvent};
+
+    #[test]
+    fn click_clusters_adopt_first_label_and_split_on_a_different_one() {
+        let events = [
+            (1_000.0, 100.0, 100.0),
+            (1_500.0, 105.0, 102.0),
+            (1_800.0, 102.0, 100.0),
+            (2_000.0, 102.0, 101.0),
+        ]
+        .map(|(time_ms, x, y)| InteractionEvent {
+            kind: "down".into(),
+            time_ms,
+            x: Some(x),
+            y: Some(y),
+            ..InteractionEvent::default()
+        });
+        let elements = [
+            ClickElement {
+                time_ms: 1_500.0,
+                label: Some("Open".into()),
+                ..ClickElement::default()
+            },
+            ClickElement {
+                time_ms: 2_000.0,
+                label: Some("Cancel".into()),
+                ..ClickElement::default()
+            },
+        ];
+        let event_refs: Vec<_> = events.iter().collect();
+        let clusters = cluster_clicks(&event_refs, &parse_click_elements(&elements));
+
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].count, 3);
+        assert_eq!(clusters[0].label.as_deref(), Some("Open"));
+        assert_eq!(clusters[1].count, 1);
+        assert_eq!(clusters[1].label.as_deref(), Some("Cancel"));
+    }
+}
+
 fn scroll_direction(total_x: f64, total_y: f64) -> &'static str {
     if total_x.abs() < 1.0 && total_y.abs() < 1.0 {
         return "mixed";
@@ -820,4 +878,142 @@ fn key_bursts(events: &[&InteractionEvent]) -> Vec<Json> {
                 .with("eventCount", Json::Num(n as f64))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // macOS virtual key codes.
+    const CONTROL: f64 = 59.0;
+    const C: f64 = 8.0;
+
+    fn key(kind: &str, time_ms: f64, key_code: f64) -> InteractionEvent {
+        InteractionEvent {
+            kind: kind.into(),
+            time_ms,
+            key_code: Some(key_code),
+            ..Default::default()
+        }
+    }
+
+    fn annotation(time_ms: f64, active: bool) -> InteractionEvent {
+        InteractionEvent {
+            kind: "annotation".into(),
+            time_ms,
+            active: Some(active),
+            ..Default::default()
+        }
+    }
+
+    fn pointer(kind: &str, time_ms: f64, x: f64, y: f64) -> InteractionEvent {
+        InteractionEvent {
+            kind: kind.into(),
+            time_ms,
+            x: Some(x),
+            y: Some(y),
+            button: Some(1.0),
+            ..Default::default()
+        }
+    }
+
+    fn span(start_ms: f64, end_ms: f64) -> Span {
+        Span { start_ms, end_ms }
+    }
+
+    fn point(t_ms: f64, x: f64, y: f64) -> Point {
+        Point { t_ms, x, y }
+    }
+
+    fn flares(events: &[InteractionEvent]) -> Vec<Span> {
+        detect_flare_spans(&events.iter().collect::<Vec<_>>(), KeycodeDialect::Mac)
+    }
+
+    // detect_flare_spans
+
+    #[test]
+    fn control_held_past_the_grace_is_a_flare_starting_after_it() {
+        let events = [
+            key("key_down", 1_000.0, CONTROL),
+            key("key_up", 1_500.0, CONTROL),
+        ];
+        assert_eq!(flares(&events), [span(1_120.0, 1_500.0)]);
+    }
+
+    #[test]
+    fn control_released_inside_the_grace_is_not_a_flare() {
+        let events = [
+            key("key_down", 1_000.0, CONTROL),
+            key("key_up", 1_100.0, CONTROL),
+        ];
+        assert_eq!(flares(&events), []);
+    }
+
+    #[test]
+    fn control_with_a_letter_is_a_shortcut_not_a_flare() {
+        let events = [
+            key("key_down", 1_000.0, CONTROL),
+            key("key_down", 1_200.0, C),
+            key("key_up", 1_300.0, C),
+            key("key_up", 1_500.0, CONTROL),
+        ];
+        assert_eq!(flares(&events), []);
+    }
+
+    // detect_annotation_spans
+
+    #[test]
+    fn annotation_left_open_ends_with_the_recording() {
+        let events = [annotation(2_000.0, true)];
+        let spans = detect_annotation_spans(&events.iter().collect::<Vec<_>>(), 5_000.0);
+        assert_eq!(spans, [span(2_000.0, 5_000.0)]);
+    }
+
+    // detect_pen_strokes
+
+    #[test]
+    fn primary_button_drag_in_a_pen_session_is_a_stroke() {
+        let events = [
+            pointer("down", 2_000.0, 10.0, 10.0),
+            pointer("move", 2_100.0, 20.0, 20.0),
+            pointer("up", 2_200.0, 30.0, 30.0),
+        ];
+        let strokes = detect_pen_strokes(
+            &events.iter().collect::<Vec<_>>(),
+            &[span(1_000.0, 5_000.0)],
+            &[],
+            |x, y, _| Some((x, y)),
+        );
+        assert_eq!(
+            strokes,
+            [PenStroke {
+                start_ms: 2_000.0,
+                end_ms: 2_200.0,
+                points: vec![(10.0, 10.0), (20.0, 20.0), (30.0, 30.0)],
+            }]
+        );
+    }
+
+    // cursor_position_at, cursor_position_before
+
+    #[test]
+    fn cursor_lookups_before_the_first_sample() {
+        let moves = [point(1_000.0, 1.0, 1.0), point(2_000.0, 2.0, 2.0)];
+        assert_eq!(cursor_position_at(&moves, 900.0, 200.0), Some((1.0, 1.0)));
+        assert_eq!(cursor_position_before(&moves, 900.0), None);
+    }
+
+    #[test]
+    fn cursor_lookups_between_two_samples() {
+        let moves = [point(1_000.0, 1.0, 1.0), point(2_000.0, 2.0, 2.0)];
+        assert_eq!(
+            cursor_position_at(&moves, 1_400.0, 1_000.0),
+            Some((1.0, 1.0))
+        );
+        assert_eq!(
+            cursor_position_at(&moves, 1_600.0, 1_000.0),
+            Some((2.0, 2.0))
+        );
+        assert_eq!(cursor_position_before(&moves, 1_600.0), Some((1.0, 1.0)));
+    }
 }

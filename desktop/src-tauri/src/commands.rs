@@ -24,7 +24,7 @@ use crate::types::{
     CursorPositionDto, SourceHighlightRectDto,
     StudioRecordingDto,
     VideoOptionsDto, WebcamCaptureDto, WebcamDeviceDto, WebcamLayoutDto, WebcamShapeDto,
-    WebcamSizeDto, WindowInfoDto, DEFAULT_COUNTDOWN_SECONDS, EVENT_MIC_CHECK_LEVEL,
+    WebcamSizeDto, WindowInfoDto, DEFAULT_COUNTDOWN_SECONDS,
     EVENT_AREA_SELECT_PURPOSE, EVENT_STUDIO_RECORDING_UPDATED, EVENT_WEBCAM_LAYOUT_CHANGED,
     EVENT_WEBCAM_START,
     EVENT_WEBCAM_STOP,
@@ -333,13 +333,7 @@ pub fn check_desktop_permissions() -> Result<DesktopPermissionsDto, String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Ok(DesktopPermissionsDto {
-            screen_recording: PermissionStatusDto::NotNeeded,
-            accessibility: PermissionStatusDto::NotNeeded,
-            microphone: PermissionStatusDto::NotNeeded,
-            camera: PermissionStatusDto::NotNeeded,
-            ready: true,
-        })
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -404,7 +398,7 @@ pub async fn open_privacy_settings(pane: Option<String>) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = pane;
-        Ok(())
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -451,6 +445,7 @@ pub async fn probe_screen_capture(strict: Option<bool>) -> Result<bool, String> 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = strict;
+        crate::capture::ensure_supported()?;
         Ok(true)
     }
 }
@@ -486,7 +481,7 @@ pub fn request_desktop_permission(permission: String) -> Result<bool, String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = permission;
-        Ok(true)
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -538,7 +533,7 @@ pub async fn request_camera_permission() -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(())
+        crate::capture::ensure_supported()
     }
 }
 
@@ -555,7 +550,7 @@ pub async fn list_webcam_devices() -> Result<Vec<WebcamDeviceDto>, String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Ok(Vec::new())
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -853,10 +848,11 @@ pub(crate) fn show_webcam_bubble_impl<R: Runtime>(
 fn show_webcam_bubble_for_request<R: Runtime>(
     app: &AppHandle<R>,
     device_id: Option<String>,
-    capturable: bool,
+    _capturable: bool,
     preview_request: u64,
     require_visible_panel: bool,
 ) -> Result<(), String> {
+    crate::capture::ensure_supported()?;
     if !crate::native_webcam::preview_request_is_current(preview_request) {
         return Ok(());
     }
@@ -919,7 +915,7 @@ fn show_webcam_bubble_for_request<R: Runtime>(
                 // bubble disappear from the captured MP4 even if it remains
                 // visible to the user.
                 unsafe {
-                    if capturable {
+                    if _capturable {
                         set_window_sharing_readonly(ns_window);
                     } else {
                         set_window_sharing_none(ns_window);
@@ -3970,7 +3966,7 @@ pub async fn get_source_thumbnail(source: CaptureSourceDto) -> Result<Option<Str
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = source;
-        Ok(None)
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -3990,10 +3986,7 @@ pub async fn list_capture_sources() -> Result<CaptureSourcesDto, String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Ok(CaptureSourcesDto {
-            displays: vec![],
-            windows: vec![],
-        })
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
@@ -4113,8 +4106,16 @@ pub async fn pick_window_at_click(app: AppHandle) -> Result<Option<u32>, String>
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = app;
-        Err("click-to-select windows is not available on this platform".to_string())
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn linux_capture_reports_unsupported_in_the_picker_and_preflight() {
+    let message = "Capture is not supported on Linux yet.";
+    assert_eq!(list_capture_sources().await.unwrap_err(), message);
+    assert_eq!(crate::local::local_setup().await.unwrap_err(), message);
 }
 
 #[cfg(test)]
@@ -4224,6 +4225,7 @@ pub async fn start_recording(
     // the capture paths.
     intent: Option<crate::recording_intent::RecordingIntentDto>,
 ) -> Result<RecordingId, StartRecordingError> {
+    crate::capture::ensure_supported().map_err(StartRecordingError::message)?;
     let local = mode == Some(crate::types::RecordingMode::Local);
     let token = if local {
         crate::local::preflight_new_recording(&app)
@@ -4293,13 +4295,16 @@ pub async fn start_recording(
 /// `start_recording.audio.mic_device_id`.
 #[tauri::command]
 pub async fn list_audio_input_devices() -> Result<Vec<AudioDeviceDto>, String> {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(crate::unsupported_on_this_platform("Audio capture"))
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     tokio::task::spawn_blocking(|| {
         #[cfg(target_os = "macos")]
         let rows = crate::capture::audio::list_input_devices();
         #[cfg(target_os = "windows")]
         let rows = crate::capture::windows::list_input_devices();
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        let rows: anyhow::Result<Vec<(String, bool)>> = Ok(vec![]);
 
         rows.map(|rows| {
             rows.into_iter()
@@ -4327,7 +4332,7 @@ pub async fn check_microphone_input(
             device_id.as_deref(),
             std::time::Duration::from_millis(1_200),
             move |level| {
-                let _ = app.emit(EVENT_MIC_CHECK_LEVEL, level);
+                let _ = app.emit(crate::types::EVENT_MIC_CHECK_LEVEL, level);
             },
         )
         .await
@@ -4344,7 +4349,7 @@ pub async fn check_microphone_input(
             device_id.as_deref(),
             std::time::Duration::from_millis(1_200),
             move |level| {
-                let _ = app.emit(EVENT_MIC_CHECK_LEVEL, level);
+                let _ = app.emit(crate::types::EVENT_MIC_CHECK_LEVEL, level);
             },
         )
         .await
@@ -4358,22 +4363,16 @@ pub async fn check_microphone_input(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, device_id);
-        // Linux dev builds have no capture backend; reporting `has_input:
-        // true` keeps the shared React preflight from blocking, and is honest
-        // in that we genuinely cannot tell.
-        Ok(MicSignalCheckDto {
-            device_name: "Mic check unavailable on this platform".to_string(),
-            level: 0.0,
-            has_input: true,
-        })
+        Err(crate::unsupported_on_this_platform("Capture"))
     }
 }
 
 /// Keep the popover's mic row live for the whole panel session on ONE input
 /// stream. Returns the monitor generation; hand it back to `stop_mic_monitor`.
 #[tauri::command]
-pub fn start_mic_monitor(app: AppHandle, device_id: Option<String>) -> u64 {
-    crate::mic_monitor::start(app, device_id)
+pub fn start_mic_monitor(app: AppHandle, device_id: Option<String>) -> Result<u64, String> {
+    crate::capture::ensure_supported()?;
+    Ok(crate::mic_monitor::start(app, device_id))
 }
 
 #[tauri::command]
@@ -5593,69 +5592,117 @@ pub(crate) fn current_hotkey_after_default_migration(app: &AppHandle) -> String 
         .unwrap_or(default_hotkey)
 }
 
+/// Keys a shortcut can end with. They are the `KeyboardEvent.code` names the
+/// shortcuts editor sends, limited to the keys `global-hotkey` can register on
+/// both macOS and Windows, so a shortcut saved on one works on the other.
+/// Escape is left out (it cancels the editor), and so are the lock, media and
+/// volume keys, which the system already owns.
+#[rustfmt::skip]
+const SHORTCUT_KEYS: &[Code] = &[
+    Code::KeyA, Code::KeyB, Code::KeyC, Code::KeyD, Code::KeyE, Code::KeyF, Code::KeyG,
+    Code::KeyH, Code::KeyI, Code::KeyJ, Code::KeyK, Code::KeyL, Code::KeyM, Code::KeyN,
+    Code::KeyO, Code::KeyP, Code::KeyQ, Code::KeyR, Code::KeyS, Code::KeyT, Code::KeyU,
+    Code::KeyV, Code::KeyW, Code::KeyX, Code::KeyY, Code::KeyZ,
+    Code::Digit0, Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4,
+    Code::Digit5, Code::Digit6, Code::Digit7, Code::Digit8, Code::Digit9,
+    Code::F1, Code::F2, Code::F3, Code::F4, Code::F5, Code::F6, Code::F7, Code::F8,
+    Code::F9, Code::F10, Code::F11, Code::F12, Code::F13, Code::F14, Code::F15, Code::F16,
+    Code::F17, Code::F18, Code::F19, Code::F20,
+    Code::Space, Code::Minus, Code::Equal, Code::BracketLeft, Code::BracketRight,
+    Code::Backslash, Code::Semicolon, Code::Quote, Code::Backquote, Code::Comma,
+    Code::Period, Code::Slash,
+    Code::ArrowUp, Code::ArrowDown, Code::ArrowLeft, Code::ArrowRight,
+    Code::Home, Code::End, Code::PageUp, Code::PageDown,
+    Code::Insert, Code::Delete, Code::Backspace, Code::Enter, Code::Tab,
+    Code::Numpad0, Code::Numpad1, Code::Numpad2, Code::Numpad3, Code::Numpad4,
+    Code::Numpad5, Code::Numpad6, Code::Numpad7, Code::Numpad8, Code::Numpad9,
+    Code::NumpadAdd, Code::NumpadSubtract, Code::NumpadMultiply, Code::NumpadDivide,
+    Code::NumpadDecimal, Code::NumpadEnter, Code::NumpadEqual,
+];
+
 fn parse_code(s: &str) -> Option<Code> {
-    match s {
-        "KeyA" => Some(Code::KeyA),
-        "KeyB" => Some(Code::KeyB),
-        "KeyC" => Some(Code::KeyC),
-        "KeyD" => Some(Code::KeyD),
-        "KeyE" => Some(Code::KeyE),
-        "KeyF" => Some(Code::KeyF),
-        "KeyG" => Some(Code::KeyG),
-        "KeyH" => Some(Code::KeyH),
-        "KeyI" => Some(Code::KeyI),
-        "KeyJ" => Some(Code::KeyJ),
-        "KeyK" => Some(Code::KeyK),
-        "KeyL" => Some(Code::KeyL),
-        "KeyM" => Some(Code::KeyM),
-        "KeyN" => Some(Code::KeyN),
-        "KeyO" => Some(Code::KeyO),
-        "KeyP" => Some(Code::KeyP),
-        "KeyQ" => Some(Code::KeyQ),
-        "KeyR" => Some(Code::KeyR),
-        "KeyS" => Some(Code::KeyS),
-        "KeyT" => Some(Code::KeyT),
-        "KeyU" => Some(Code::KeyU),
-        "KeyV" => Some(Code::KeyV),
-        "KeyW" => Some(Code::KeyW),
-        "KeyX" => Some(Code::KeyX),
-        "KeyY" => Some(Code::KeyY),
-        "KeyZ" => Some(Code::KeyZ),
-        "Digit0" => Some(Code::Digit0),
-        "Digit1" => Some(Code::Digit1),
-        "Digit2" => Some(Code::Digit2),
-        "Digit3" => Some(Code::Digit3),
-        "Digit4" => Some(Code::Digit4),
-        "Digit5" => Some(Code::Digit5),
-        "Digit6" => Some(Code::Digit6),
-        "Digit7" => Some(Code::Digit7),
-        "Digit8" => Some(Code::Digit8),
-        "Digit9" => Some(Code::Digit9),
-        "F1" => Some(Code::F1),
-        "F2" => Some(Code::F2),
-        "F3" => Some(Code::F3),
-        "F4" => Some(Code::F4),
-        "F5" => Some(Code::F5),
-        "F6" => Some(Code::F6),
-        "F7" => Some(Code::F7),
-        "F8" => Some(Code::F8),
-        "F9" => Some(Code::F9),
-        "F10" => Some(Code::F10),
-        "F11" => Some(Code::F11),
-        "F12" => Some(Code::F12),
-        "Space" => Some(Code::Space),
-        "Minus" => Some(Code::Minus),
-        "Equal" => Some(Code::Equal),
-        "BracketLeft" => Some(Code::BracketLeft),
-        "BracketRight" => Some(Code::BracketRight),
-        "Backslash" => Some(Code::Backslash),
-        "Semicolon" => Some(Code::Semicolon),
-        "Quote" => Some(Code::Quote),
-        "Backquote" => Some(Code::Backquote),
-        "Comma" => Some(Code::Comma),
-        "Period" => Some(Code::Period),
-        "Slash" => Some(Code::Slash),
-        _ => None,
+    s.parse::<Code>()
+        .ok()
+        .filter(|code| SHORTCUT_KEYS.contains(code))
+}
+
+/// What the shortcuts editor shows when the key pressed cannot end a
+/// shortcut, rather than the internal key name.
+pub(crate) const UNSUPPORTED_SHORTCUT: &str =
+    "That key can't be used in a shortcut. Pick a letter, number, arrow, function or numpad key.";
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::{parse_hotkey, SHORTCUT_KEYS};
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+
+    #[test]
+    fn every_shortcut_key_parses_by_the_name_the_editor_sends() {
+        // `Code`'s Display is the W3C `KeyboardEvent.code` name.
+        for &code in SHORTCUT_KEYS {
+            assert_eq!(
+                parse_hotkey(&format!("Ctrl+Shift+{code}")),
+                Some(Shortcut::new(
+                    Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                    code
+                )),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_past_the_old_table_are_accepted() {
+        for (hotkey, mods, code) in [
+            (
+                "Meta+Shift+ArrowUp",
+                Modifiers::META | Modifiers::SHIFT,
+                Code::ArrowUp,
+            ),
+            (
+                "Ctrl+Alt+Numpad1",
+                Modifiers::CONTROL | Modifiers::ALT,
+                Code::Numpad1,
+            ),
+            ("Ctrl+F13", Modifiers::CONTROL, Code::F13),
+            (
+                "Meta+Alt+Enter",
+                Modifiers::META | Modifiers::ALT,
+                Code::Enter,
+            ),
+            (
+                "Alt+Shift+PageDown",
+                Modifiers::ALT | Modifiers::SHIFT,
+                Code::PageDown,
+            ),
+        ] {
+            assert_eq!(
+                parse_hotkey(hotkey),
+                Some(Shortcut::new(Some(mods), code)),
+                "{hotkey}"
+            );
+        }
+        // The keys that worked before still do.
+        assert!(parse_hotkey("Meta+Shift+KeyR").is_some());
+        assert!(parse_hotkey("Meta+Shift+Digit4").is_some());
+        assert!(parse_hotkey("Ctrl+BracketLeft").is_some());
+    }
+
+    #[test]
+    fn keys_that_cannot_end_a_shortcut_are_refused() {
+        for hotkey in [
+            "Meta+Escape",   // cancels the editor
+            "Ctrl+CapsLock", // lock and media keys belong to the system
+            "Ctrl+AudioVolumeUp",
+            "Ctrl+MediaPlayPause",
+            "Ctrl+IntlBackslash", // global-hotkey cannot register it
+            "Ctrl+F24",           // macOS has no F21-F24
+            "Ctrl+NotAKey",
+            "KeyA",       // no modifier
+            "Hyper+KeyA", // unknown modifier
+        ] {
+            assert_eq!(parse_hotkey(hotkey), None, "{hotkey}");
+        }
     }
 }
 
@@ -5949,7 +5996,7 @@ pub fn update_recording_settings(
 
 #[tauri::command]
 pub async fn update_hotkey(app: AppHandle, hotkey: String) -> Result<(), String> {
-    let new_sc = parse_hotkey(&hotkey).ok_or_else(|| format!("invalid hotkey: {hotkey}"))?;
+    let new_sc = parse_hotkey(&hotkey).ok_or_else(|| UNSUPPORTED_SHORTCUT.to_string())?;
     if crate::recorder_actions::reserved_for(&app, new_sc) { return Err("This shortcut is used by a recording control".into()); }
 
     let store = app.store(SETTINGS_STORE).map_err(|e| e.to_string())?;
