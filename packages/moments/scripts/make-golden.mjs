@@ -467,6 +467,103 @@ const cases = [];
   });
 }
 
+// 14. Ordinary key presses, with no Control key held.
+{
+  const r = recorder();
+  r.key(1000, 0, "key_down").key(1100, 0, "key_up");
+  r.key(1300, 1, "key_down").key(1400, 1, "key_up");
+  r.key(2600, 2, "key_down").key(2700, 2, "key_up");
+  cases.push({
+    name: "keyboard-bursts",
+    description: "Ordinary key presses without Control: two key bursts and no flare.",
+    input: input({
+      durationMs: 5000,
+      transcript: utterance(3000, 500, "entering a search query"),
+      ...r.done(),
+      capture: SCREEN,
+    }),
+    cues: [{ timestamp_ms: 3000, reason: "The user enters a search query." }],
+  });
+}
+
+// 15. Scroll bursts in the model's cursor context. Scrolls alone do not pick a frame.
+{
+  const interactions = [
+    // Deliberately out of order. The 100 ms sample anchors a burst spanning
+    // two consecutive 900 ms gaps. Its summed deltas (4, 4) tie.
+    { kind: "scroll", time_ms: 1000, x: 720, y: 450, delta_x: -4, delta_y: 2 },
+    { kind: "scroll", time_ms: 100, x: 360, y: 225, delta_x: 6, delta_y: 0 },
+    { kind: "scroll", time_ms: 1900, x: 720, y: 450, delta_x: 2, delta_y: 2 },
+    // Outside the capture: cannot bridge the 901 ms gap to the next visible scroll.
+    { kind: "scroll", time_ms: 2300, x: 1500, y: 450, delta_y: 100 },
+    { kind: "scroll", time_ms: 2801, x: 1080, y: 675, delta_x: -8, delta_y: 1 },
+    // Reversing leaves half a unit on both axes. A full unit still has a direction.
+    { kind: "scroll", time_ms: 3800, x: 720, y: 450, delta_x: 8, delta_y: 4 },
+    { kind: "scroll", time_ms: 3900, x: 720, y: 450, delta_x: -7.5, delta_y: -3.5 },
+    { kind: "scroll", time_ms: 4801, delta_x: 1 },
+  ];
+  cases.push({
+    name: "scroll-bursts",
+    description: "Scroll bursts keep the first position and use the net direction. Only in-picture or unlocated scrolls can bridge a 900 ms gap.",
+    input: input({
+      durationMs: 5000,
+      interactions,
+      transcript: [{ startMs: 2800, endMs: 3400, text: "This column is clipped." }],
+      capture: SCREEN,
+    }),
+    cues: [{ timestamp_ms: 2800, reason: "The speaker points out the clipped column." }],
+  });
+}
+
+// 16. Flare coordinates with late post-frame moves (standalone and spoken-cue fused).
+{
+  const r = recorder().at(40, 40);
+  r.move(0, 40, 40);
+  r.hold(500, 3000);
+  r.move(2990, 180, 40); // closer to 2880 than t=0, and after the frame
+  r.move(4000, 40, 40);
+  r.hold(4500, 7000);
+  r.move(6990, 240, 40); // leaves the 200x200 capture right after the 6880 frame
+  r.move(8000, 40, 40);
+  r.hold(8500, 11000);
+  r.move(10990, 180, 40); // fused with a spoken cue
+  const transcript = utterance(9000, 1500, "look at this button");
+  cases.push({
+    name: "flare-late-moves",
+    description: "Flare coordinates match the pre-frame pointer position even when a closer move follows the screenshot frame.",
+    input: input({
+      durationMs: 12_000,
+      transcript,
+      ...r.done(),
+      capture: { x: 0, y: 0, width: 200, height: 200, output_width: 200, output_height: 200 },
+    }),
+    cues: [{ timestamp_ms: 9000, reason: "The speaker highlights this button." }],
+  });
+}
+
+// 17. Flare with fractional release time and window move exactly at the rounded frame.
+{
+  const r = recorder().at(150, 100);
+  r.move(0, 150, 100);
+  r.hold(500, 3000.6); // frame rounds to 2881 ms
+  r.move(2881, 320, 160);
+  r.move(2882, 480, 220);
+  const captureTimeline = [
+    { time_ms: 0, x: 0, y: 0, width: 400, height: 400 },
+    { time_ms: 2881, x: 200, y: 100, width: 400, height: 400 },
+  ];
+  cases.push({
+    name: "flare-rounded-frame",
+    description: "Fractional Control release rounds the frame to 2881 ms for both pointer lookup and capture timeline.",
+    input: input({
+      durationMs: 4000,
+      ...r.done(),
+      capture: { x: 0, y: 0, width: 400, height: 400, output_width: 800, output_height: 800 },
+    }),
+    captureTimeline,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Running.
 

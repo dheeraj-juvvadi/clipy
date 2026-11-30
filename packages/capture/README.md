@@ -10,6 +10,7 @@ It supports display selection, Linux window capture, optional microphone recordi
 - Display enumeration and selection.
 - Linux window capture.
 - Optional microphone recording.
+- Optional Linux system-audio recording (PulseAudio or PipeWire), mixed with the microphone when both are on.
 - Pointer movement and click tracking where supported.
 - H.264 video encoding.
 - Fragmented MP4 output to preserve playable recordings after interruptions.
@@ -200,6 +201,8 @@ startCapture(options: CaptureOptions): Promise<CaptureSession>
 | `fps` | `number` | Frames per second. Defaults to 30. |
 | `maxSeconds` | `number` | Optional automatic recording duration limit. |
 | `microphone` | `boolean \| string` | Enables microphone recording or selects a device. |
+| `micGain`, `systemGain` | `number` | Linux only. Volume multipliers (above 0, at most 10, default 1) for the microphone and the system audio when both are mixed. Ignored when only one is recorded. |
+| `systemAudio` | `boolean \| string` | Linux only. `true` records what the default output plays (its `.monitor` source, found with `pactl`); a string names a sink or monitor (`.monitor` is appended if missing). With `microphone` also on, both are mixed into one track (`amix`, `normalize=0`, `aresample=async=1`). A missing `pactl`, sink or `pulse` input adds a warning to `CaptureResult.warnings` and records without system audio. |
 | `xDisplay` | `string` | Linux X11 display. Defaults to `$DISPLAY`. |
 
 **Example**
@@ -229,9 +232,21 @@ console.log(result.warnings);
 The returned session provides:
 
 - `startedAt`: Recording start time in epoch milliseconds.
-- `ended`: Promise that resolves when FFmpeg exits.
+- `ended`: Promise that resolves when FFmpeg exits on its own (e.g. `maxSeconds`), not when the recording is paused.
+- `pause()`: Ends the current video segment. FFmpeg cannot pause a screen grab, so the paused stretch is left out of the video and pointer samples taken while paused are dropped. Pausing an already-paused capture does nothing.
+- `resume()`: Records a new segment after `pause()`. `stop()` joins the segments into the output file. Does nothing if the capture is already recording.
 - `stop()`: Stops recording and returns the capture result.
 - `abort()`: Aborts recording and removes the output file.
+
+`durationMs` and the interaction times count only recorded time, so a pause adds nothing to either.
+
+```ts
+const session = await startCapture({ outPath: "./recordings/screen.mp4" });
+await session.pause();  // ends the current segment
+// ...time spent paused is excluded from the video...
+await session.resume(); // starts the next segment
+const result = await session.stop(); // joins the segments
+```
 
 **CaptureResult**
 

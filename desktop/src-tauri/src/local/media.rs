@@ -35,6 +35,29 @@ pub struct FrameRequest {
     pub output: PathBuf,
 }
 
+/// Failure for one requested frame slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// The video could not be sought or decoded at this timestamp; callers can
+    /// record a capture gap and keep the rest of the recording.
+    Undecodable(String),
+    /// Cancellation, timeout, or writing the output image failed; callers abort
+    /// so Retry is offered.
+    Fatal(String),
+}
+
+impl FrameError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Undecodable(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+
+    pub fn is_undecodable(&self) -> bool {
+        matches!(self, Self::Undecodable(_))
+    }
+}
+
 /// The compressed audio written for transcription.
 pub struct AudioExtract {
     pub seconds: f64,
@@ -62,15 +85,19 @@ pub fn duration_seconds(video: &Path) -> Result<f64> {
 }
 
 /// Writes one JPEG per request and returns, in request order, the time of
-/// the frame actually written or why it was not. Cancellation and the
-/// timeout are reported per slot rather than as an error, so the frames that
-/// did land are still indexed by the caller.
+/// the frame actually written or why it was not. Cancellation, timeout, and
+/// save errors are reported as [`FrameError::Fatal`]; per-frame seek and
+/// decode failures are [`FrameError::Undecodable`] so callers can note a gap
+/// and keep the remaining screenshots.
 pub fn extract_frames(
     video: &Path,
     requests: &[FrameRequest],
     cancel: &Path,
-) -> Result<Vec<Result<f64, String>>> {
-    let mut results = vec![Err("Frame was not generated.".to_string()); requests.len()];
+) -> Result<Vec<Result<f64, FrameError>>> {
+    let mut results = vec![
+        Err(FrameError::Undecodable("Frame was not generated.".to_string()));
+        requests.len()
+    ];
     if requests.is_empty() {
         return Ok(results);
     }
@@ -86,17 +113,15 @@ pub fn extract_frames(
         .video()
         .context("open video decoder")?;
 
+    let clamp_target = |s: f64| if s.is_finite() { s.max(0.0) } else { 0.0 };
     // Time order minimises seeks; results still land in request order.
     let mut order: Vec<usize> = (0..requests.len()).collect();
-    order.sort_by(|a, b| {
-        requests[*a]
-            .seconds
-            .partial_cmp(&requests[*b].seconds)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order.sort_by(|a, b| clamp_target(requests[*a].seconds).total_cmp(&clamp_target(requests[*b].seconds)));
     let started = Instant::now();
     let mut jpeg = JpegWriter::default();
     let mut position: Option<f64> = None;
+    let mut last_frame: Option<(frame::Video, f64)> = None;
+    let mut reached_eof = false;
     let mut stopped: Option<&str> = None;
     for index in order {
         if stopped.is_none() && cancel.exists() {
@@ -106,30 +131,77 @@ pub fn extract_frames(
             stopped = Some("Local frame extraction timed out. Saved recording files remain on this PC.");
         }
         if let Some(reason) = stopped {
-            results[index] = Err(reason.to_string());
+            results[index] = Err(FrameError::Fatal(reason.to_string()));
             continue;
         }
-        let target = requests[index].seconds.max(0.0);
+        let target = clamp_target(requests[index].seconds);
+        // Requests are sorted ascending: if the previously returned frame
+        // already meets `target` (or we already hit EOF), reuse it instead of
+        // re-seeking or calling `decoder.send_eof()` a second time.
+        if let Some((ref frame, at)) = last_frame {
+            if reached_eof || at + 1e-3 >= target {
+                results[index] = jpeg
+                    .write(frame, &requests[index].output)
+                    .map(|()| at)
+                    .map_err(FrameError::Fatal);
+                continue;
+            }
+        }
+        if reached_eof {
+            results[index] = Err(FrameError::Undecodable("Could not decode local frame.".to_string()));
+            continue;
+        }
         let seek = position.is_none_or(|at| target < at || target - at > FORWARD_DECODE_WINDOW);
         if seek {
             let ts = (target * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
             if let Err(error) = input.seek(ts, ..ts) {
-                results[index] = Err(format!("Could not seek local recording: {error}"));
+                results[index] = Err(FrameError::Undecodable(format!(
+                    "Could not seek local recording: {error}"
+                )));
                 continue;
             }
             decoder.flush();
             position = None;
+            last_frame = None;
+            reached_eof = false;
         }
         results[index] = match decode_until(&mut input, &mut decoder, stream_index, time_base, target) {
-            Ok(Some((frame, at))) => {
+            Ok(DecodedFrame::Hit { frame, at }) => {
                 position = Some(at);
-                jpeg.write(&frame, &requests[index].output).map(|()| at)
+                let written = jpeg
+                    .write(&frame, &requests[index].output)
+                    .map(|()| at)
+                    .map_err(FrameError::Fatal);
+                last_frame = Some((frame, at));
+                written
             }
-            Ok(None) => Err("Could not decode local frame.".to_string()),
-            Err(error) => Err(format!("Could not decode local frame: {error}")),
+            Ok(DecodedFrame::Eof(found)) => {
+                reached_eof = true;
+                let resolved = found.or_else(|| last_frame.clone());
+                match resolved {
+                    Some((frame, at)) => {
+                        position = Some(at);
+                        let written = jpeg
+                            .write(&frame, &requests[index].output)
+                            .map(|()| at)
+                            .map_err(FrameError::Fatal);
+                        last_frame = Some((frame, at));
+                        written
+                    }
+                    None => Err(FrameError::Undecodable("Could not decode local frame.".to_string())),
+                }
+            }
+            Err(error) => Err(FrameError::Undecodable(format!(
+                "Could not decode local frame: {error}"
+            ))),
         };
     }
     Ok(results)
+}
+
+enum DecodedFrame {
+    Hit { frame: frame::Video, at: f64 },
+    Eof(Option<(frame::Video, f64)>),
 }
 
 /// Decodes forward to the first frame at or after `target`, or the last
@@ -140,7 +212,7 @@ fn decode_until(
     stream_index: usize,
     time_base: Rational,
     target: f64,
-) -> Result<Option<(frame::Video, f64)>> {
+) -> Result<DecodedFrame> {
     let seconds_of = |frame: &frame::Video| {
         frame
             .timestamp()
@@ -159,20 +231,23 @@ fn decode_until(
         }
         None
     };
+    if let Some((frame, at)) = drain(decoder, &mut last) {
+        return Ok(DecodedFrame::Hit { frame, at });
+    }
     for (stream, packet) in input.packets() {
         if stream.index() != stream_index {
             continue;
         }
         decoder.send_packet(&packet)?;
-        if let Some(hit) = drain(decoder, &mut last) {
-            return Ok(Some(hit));
+        if let Some((frame, at)) = drain(decoder, &mut last) {
+            return Ok(DecodedFrame::Hit { frame, at });
         }
     }
     decoder.send_eof()?;
     if let Some(hit) = drain(decoder, &mut last) {
-        return Ok(Some(hit));
+        return Ok(DecodedFrame::Eof(Some(hit)));
     }
-    Ok(last)
+    Ok(DecodedFrame::Eof(last))
 }
 
 /// Scales a decoded frame into the size budget and writes it as a JPEG,
@@ -523,6 +598,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_requests_near_or_past_end_reuse_decoded_frame() {
+        crate::encoder::Mp4Encoder::init_global();
+        let dir = tempfile::tempdir().unwrap();
+        let requests = vec![
+            FrameRequest { seconds: 1.01, output: dir.path().join("same_a.jpg") },
+            FrameRequest { seconds: 1.01, output: dir.path().join("same_b.jpg") },
+            FrameRequest { seconds: 1.4, output: dir.path().join("tail_a.jpg") },
+            FrameRequest { seconds: 1.5, output: dir.path().join("eof_a.jpg") },
+            FrameRequest { seconds: 2.0, output: dir.path().join("eof_b.jpg") },
+        ];
+        let results = extract_frames(&fixture(), &requests, &dir.path().join("cancelled")).unwrap();
+        assert_eq!(results.len(), 5);
+        for (i, res) in results.iter().enumerate() {
+            assert!(res.is_ok(), "slot {i} failed: {res:?}");
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[3], results[4]);
+    }
+
+    #[test]
     fn cancelled_extraction_reports_every_remaining_slot() {
         crate::encoder::Mp4Encoder::init_global();
         let dir = tempfile::tempdir().unwrap();
@@ -530,8 +625,26 @@ mod tests {
         std::fs::write(&cancel, b"").unwrap();
         let requests = vec![FrameRequest { seconds: 0.5, output: dir.path().join("x.jpg") }];
         let results = extract_frames(&fixture(), &requests, &cancel).unwrap();
-        assert_eq!(results[0].as_ref().unwrap_err(), "Local frame extraction cancelled.");
+        assert_eq!(
+            results[0].as_ref().unwrap_err(),
+            &FrameError::Fatal("Local frame extraction cancelled.".to_string())
+        );
         assert!(!dir.path().join("x.jpg").exists());
+    }
+
+    #[test]
+    fn save_failure_is_fatal() {
+        crate::encoder::Mp4Encoder::init_global();
+        let dir = tempfile::tempdir().unwrap();
+        let unwritable = dir.path().join("not-a-file");
+        std::fs::create_dir(&unwritable).unwrap();
+        let results = extract_frames(
+            &fixture(),
+            &[FrameRequest { seconds: 0.5, output: unwritable }],
+            &dir.path().join("cancelled"),
+        )
+        .unwrap();
+        assert!(matches!(results[0], Err(FrameError::Fatal(_))), "{:?}", results[0]);
     }
 
     #[test]

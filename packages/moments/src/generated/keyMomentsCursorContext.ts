@@ -190,8 +190,8 @@ export interface ClickCluster {
     readonly x: number;
     readonly y: number;
     count: number;
-    readonly label: string | null;
-    readonly selector?: string | null;
+    label: string | null;
+    selector?: string | null;
 }
 export interface CaptureRect {
     readonly x: number;
@@ -432,6 +432,10 @@ function clusterClicks(events: readonly CursorEvent[], clickElements: readonly C
             (!label || !last.label || label === last.label) &&
             (!selector || !last.selector || selector === last.selector)) {
             last.count += 1;
+            if (!last.label && label)
+                last.label = label;
+            if (!last.selector && selector)
+                last.selector = selector;
             continue;
         }
         clusters.push({
@@ -446,12 +450,16 @@ function clusterClicks(events: readonly CursorEvent[], clickElements: readonly C
     return clusters;
 }
 function clickElementAt(elements: readonly ClickElementEntry[], tMs: number): ClickElementEntry | null {
+    let fallback: ClickElementEntry | null = null;
     for (const entry of elements) {
-        if (Math.abs(entry.time_ms - tMs) <= 50 && (entry.label || entry.selector)) {
+        if (!entry.label && !entry.selector)
+            continue;
+        if (entry.time_ms === tMs)
             return entry;
-        }
+        if (!fallback && Math.abs(entry.time_ms - tMs) <= 50)
+            fallback = entry;
     }
-    return null;
+    return fallback;
 }
 function buildPromptContext(events: readonly CursorEvent[], clicks: readonly ClickCluster[], dwells: readonly HoverDwell[], flares: readonly FlareSpan[], penStrokes: readonly DrawStroke[], opts: {
     readonly captureRect: CaptureRect | null;

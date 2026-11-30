@@ -1,0 +1,4 @@
+# Unmodified files from https://github.com/arecformat/arec/tree/d75aefbe9c482fe9e5e7c6bab6945a4b2684140e
+5ec6faf7acdb9cb002c04a5c367bbc42edd6f3a94241893b8633e3be1058600f  LICENSE.md
+56b0da9c6511936082cc20fbfb12f5f56de57ef1ca9f97e007b1a91da8a06c8a  bin/arec-validate.mjs
+69faa204746041024e878ce04a1b50ae57323b10d521951c68fb547ab7e68a39  validator/validate.mjs

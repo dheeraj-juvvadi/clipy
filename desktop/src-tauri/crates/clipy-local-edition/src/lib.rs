@@ -8,11 +8,13 @@
 //! - [`sidecar`]: `recording.cursor.json` and the transcript to the moment
 //!   planner's [`clipy_local_moments::Input`], and the plan back to the v2
 //!   JSON the app already validates.
+//! - [`retention`]: keeping a recording, and when an unkept one expires.
 //! - [`disclosure`]: what the AREC and the status line say left the
 //!   computer, from what was actually sent for this recording.
 //! - [`transcript`]: transcript gaps and segments in the app's format.
 
 pub mod disclosure;
+pub mod retention;
 pub mod settings;
 pub mod sidecar;
 mod text;

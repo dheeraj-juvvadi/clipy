@@ -8,3 +8,6 @@ segmentation/vision_wasm_internal.*
 
 # Staged sherpa-onnx DLLs for the local edition (scripts/stage-sherpa-onnx.mjs)
 sherpa-bin/
+
+# SwiftPM output if parakeet/ is built by hand (build.rs uses target/parakeet-build)
+parakeet/.build/

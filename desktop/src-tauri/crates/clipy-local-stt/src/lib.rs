@@ -9,6 +9,9 @@
 //!
 //! - [`transcribe_local`]: a downloaded sherpa-onnx model run in this
 //!   process. Nothing leaves the machine.
+//! - [`transcribe_local_with_words`]: the same, plus dictionary words for a
+//!   model that reads them (`whisper-small`, through whisper.cpp, behind the
+//!   `whisper` feature).
 //! - [`transcribe_with_provider`]: the audio is sent to a provider with the
 //!   user's own key.
 //! - [`download_model`] / [`model_status`]: nothing is downloaded unless the
@@ -30,17 +33,22 @@ pub mod audio;
 pub mod chunking;
 mod engine;
 mod error;
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
+mod hotwords;
 mod local;
 pub mod models;
 pub mod providers;
 mod util;
+mod whisper_engine;
 
 #[cfg(test)]
 mod test_server;
 
 pub use audio::{read_wav, read_wav_bytes, wav_from_pcm, SAMPLE_RATE};
 pub use error::{Result, SttError};
-pub use local::{transcribe_local, LOCAL_ENGINE_AVAILABLE};
+pub use local::{
+    transcribe_local, transcribe_local_with_words, LOCAL_ENGINE_AVAILABLE, WHISPER_ENGINE_AVAILABLE,
+};
 pub use models::{default_model_dir, download_model, model_status, LocalModelId, ModelStatus};
 pub use providers::{transcribe_with_provider, ProviderConfig};
 

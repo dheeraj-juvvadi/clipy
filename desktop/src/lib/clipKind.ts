@@ -44,7 +44,8 @@ export function clipSwatch(entry: Pick<ClipEntryDto, "text" | "image">): string 
 /** The second line of a row: the host for a link, else its size. */
 export function clipDetail(entry: Pick<ClipEntryDto, "text" | "image">, t: DesktopT = englishT): string {
   if (entry.image) return `${entry.image.width}×${entry.image.height}`;
-  const text = entry.text;
+  // A copied line often brings its line break, which does not start another line.
+  const text = entry.text.replace(/\r?\n$/, "");
   if (clipKind(entry) === "link") {
     try {
       return new URL(text.trim()).hostname;

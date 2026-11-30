@@ -186,7 +186,10 @@ pub fn set_recorder_shortcut(app: AppHandle, action: String, hotkey: String) -> 
     let new_shortcut = if hotkey.is_empty() {
         None
     } else {
-        Some(crate::commands::parse_hotkey(&hotkey).ok_or_else(|| format!("invalid hotkey: {hotkey}"))?)
+        Some(
+            crate::commands::parse_hotkey(&hotkey)
+                .ok_or_else(|| crate::commands::UNSUPPORTED_SHORTCUT.to_string())?,
+        )
     };
     let stop = crate::commands::current_hotkey_after_default_migration(&app);
     if let Some(shortcut) = new_shortcut {

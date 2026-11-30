@@ -15,7 +15,7 @@
  * playable file.
  */
 import { checkCapture as check } from "./check.js";
-import { listMicrophones as listMics, listSources as list } from "./sources.js";
+import { defaultSinkMonitor as getDefaultSinkMonitor, listMicrophones as listMics, listSources as list, listSystemAudioSources as listMonitors } from "./sources.js";
 import type { CaptureCheck, CaptureSource, Platform } from "./types.js";
 
 export type {
@@ -35,8 +35,8 @@ export { startVirtualDisplay, type VirtualDisplay } from "./virtualDisplay.js";
 // this before exiting; calling process.exit does it too.
 export { stopAllChildren } from "./children.js";
 
-export function checkCapture(platform?: Platform): Promise<CaptureCheck> {
-  return check(platform);
+export function checkCapture(platform?: Platform, opts?: { systemAudio?: boolean }): Promise<CaptureCheck> {
+  return check(platform, opts);
 }
 
 /** Linux: pass `{ xDisplay }` to list a display other than $DISPLAY. */
@@ -53,6 +53,27 @@ export function listMicrophones(platform?: Platform): Promise<string[]> {
   return listMics(platform);
 }
 
+/** Linux: list PulseAudio / PipeWire `.monitor` sources for `systemAudio`. */
+export function listSystemAudioSources(): Promise<string[]> {
+  return listMonitors();
+}
+
+/** Linux: the default sink's `.monitor` source name, or null if `pactl` or a sink is unavailable. */
+export function defaultSinkMonitor(): Promise<string | null> {
+  return getDefaultSinkMonitor();
+}
+
 // Lower-level pieces, for tools that build their own command lines.
-export { buildFfmpegArgs, pickH264Encoder, videoFilter, type CapturePlan, type VideoInput, type AudioInput } from "./ffmpegArgs.js";
+export {
+  audioMixFilter,
+  buildFfmpegArgs,
+  checkGain,
+  pickH264Encoder,
+  supportsAmixNormalize,
+  videoFilter,
+  type CapturePlan,
+  type VideoInput,
+  type AudioInput,
+} from "./ffmpegArgs.js";
+export { parsePactlMonitors } from "./sources.js";
 export { samplesToEvents, parseSampleLine, type PointerSample } from "./sidecar.js";

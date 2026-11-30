@@ -37,7 +37,7 @@ const SSN_PATTERN = /\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b/g;
 const CARD_NUMBER_PATTERN = /\b(?:[0-9]{4}[ -]){3}[0-9]{1,4}\b|\b[0-9]{13,19}\b/g;
 const SENSITIVE_PATH_SEGMENT_PATTERN = /(?:^|\/)(?:[0-9]{4,}|[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12}|[A-Za-z0-9_-]{16,}|(?=[A-Za-z0-9_-]{10,}(?:\/|$))(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]+)(?=\/|$)/g;
 const SENSITIVE_QUERY_KEY_PATTERN = new RegExp(`^(?:${SECRET_KEY_NAMES}|ssn|sin|nino|tax[_-]?id|dob|birth[_-]?date|credit[_-]?card|card[_-]?number|cardnumber|cvv|cvc|pan|iban|account[_-]?number|email|e[_-]?mail|phone|tel|mobile|address|postcode|zip)$`, 'i');
-const SENSITIVE_FIELD_PATTERN = new RegExp(`${SECRET_KEY_NAMES}|api[_-]?key|otp|one[_-]?time|ssn|social[_-]?security|tax[_-]?id|dob|birth|passport|licen[cs]e[_-]?number|credit[_-]?card|card[_-]?number|cardnumber|card[_-]?cvc|cvv|cvc|iban|account[_-]?number|routing[_-]?number|e[_-]?mail|phone|mobile|address|street|postcode|postal|zip[_-]?code|first[_-]?name|last[_-]?name|full[_-]?name|surname`, 'i');
+const SENSITIVE_FIELD_PATTERN = new RegExp(`${SECRET_KEY_NAMES}|api[_-]?key|otp|one[_-]?time|passcode|(?:verification|verify|mfa|2fa|two[_-]?factor|auth|security|sms|login)[_-]?code|ssn|social[_-]?security|tax[_-]?id|dob|birth|passport|licen[cs]e[_-]?number|credit[_-]?card|card[_-]?number|cardnumber|card[_-]?cvc|cvv|cvc|iban|account[_-]?number|routing[_-]?number|e[_-]?mail|phone|mobile|address|street|postcode|postal|zip[_-]?code|first[_-]?name|last[_-]?name|full[_-]?name|surname`, 'i');
 const DESCRIPTIVE_FIELD_SUFFIX_PATTERN = /(?:[_-]?(?:type|count|length|expires?(?:[_-]?(?:in|at))?|status|required|enabled|present|valid|verified|exists|policy|strength|hint|format|provider|method|scope|label|placeholder|changed|set))$/i;
 const ALWAYS_WITHHELD_HEADERS = new Set([
     'authorization',
@@ -50,6 +50,16 @@ const ALWAYS_WITHHELD_HEADERS = new Set([
     'x-csrf-token',
     'x-xsrf-token',
 ]);
+const SENSITIVE_HEADER_NAME_PATTERN = /(?:^|[-_])(?:key|auth)$|^x-auth[-_]|^dpop$/i;
+const CREDENTIAL_PARAM_PATTERN = /^(?:code|code[_-]?verifier|device[_-]?code|user[_-]?code|key|sig|ticket|auth|jwt|access[_-]?key|accesskey|samlrequest|samlresponse|assertion)$/i;
+export function isSensitiveDiagnosticHeader(name: string): boolean {
+    const key = String(name).trim();
+    return isSensitiveDiagnosticField(key) || SENSITIVE_HEADER_NAME_PATTERN.test(key);
+}
+export function isCredentialDiagnosticParam(name: string): boolean {
+    const key = String(name).trim();
+    return isSensitiveDiagnosticField(key) || CREDENTIAL_PARAM_PATTERN.test(key);
+}
 export function isSensitiveDiagnosticField(name: string): boolean {
     const key = String(name).trim();
     if (!key)
@@ -361,7 +371,7 @@ function redactMultipartBody(text: string, boundary: string): string {
         const isFile = /\bfilename\*?\s*=/i.test(headers);
         const kept = isFile
             ? MULTIPART_FILE_OMITTED
-            : !name || isSensitiveDiagnosticField(name)
+            : !name || isCredentialDiagnosticParam(name)
                 ? DIAGNOSTIC_REDACTED
                 : redactPatterns(value);
         const partHeaders = isFile
@@ -401,7 +411,7 @@ export function redactDiagnosticBody(body: string, contentType: string | null, m
             const params = new URLSearchParams(raw);
             const out: string[] = [];
             for (const [key, value] of params) {
-                out.push(`${encodeURIComponent(key)}=${isSensitiveDiagnosticField(key) ? DIAGNOSTIC_REDACTED : encodeURIComponent(redactPatterns(value))}`);
+                out.push(`${encodeURIComponent(key)}=${isCredentialDiagnosticParam(key) ? DIAGNOSTIC_REDACTED : encodeURIComponent(redactPatterns(value))}`);
             }
             redacted = out.join('&');
         }
@@ -427,7 +437,7 @@ export function redactDiagnosticHeaders(headers: unknown): Record<string, string
         if (!name || !/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name))
             continue;
         const value = typeof rawValue === 'string' ? rawValue : rawValue == null ? '' : String(rawValue);
-        out[name] = isSensitiveDiagnosticField(name)
+        out[name] = isSensitiveDiagnosticHeader(name)
             ? DIAGNOSTIC_REDACTED
             : redactBrowserDiagnosticText(value, MAX_TEXT_LENGTH) || '';
         count++;
@@ -445,7 +455,7 @@ export function redactDiagnosticFullUrl(value: string): string | null {
         const path = redactPatterns(parsed.pathname);
         const query: string[] = [];
         for (const [key, val] of parsed.searchParams) {
-            query.push(`${encodeURIComponent(key.slice(0, 64))}=${isSensitiveDiagnosticField(key) || SENSITIVE_QUERY_KEY_PATTERN.test(key)
+            query.push(`${encodeURIComponent(key.slice(0, 64))}=${isCredentialDiagnosticParam(key) || SENSITIVE_QUERY_KEY_PATTERN.test(key)
                 ? DIAGNOSTIC_REDACTED
                 : encodeURIComponent(redactPatterns(val)).replace(/%5B(redacted[a-z-]*)%5D/gi, '[$1]')}`);
         }

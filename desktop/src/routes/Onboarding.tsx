@@ -16,7 +16,21 @@ import {
   relaunchIntoSetup,
   requestDesktopPermission,
   setLaunchAtLogin,
+  getTalkSettings,
+  getTranscriptionDictionary,
+  setTranscriptionDictionaryLearning,
+  startModelAutoDownload,
+  getModelAutoDownload,
+  declineModelAutoDownload,
+  downloadTranscriptionModel,
+  cancelTranscriptionModelDownload,
+  getTranscriptionSettings,
+  onModelAutoDownload,
+  onTranscriptionModelProgress,
+  type ModelAutoDownloadDto,
+  type TranscriptionModelDto,
   type AuthStateDto,
+  type TalkKey,
   type DesktopPermission,
   type DesktopPermissionsDto,
   type LoginItemStatus,
@@ -40,16 +54,38 @@ import { APP_NAME, LOCAL_EDITION } from "../lib/edition";
  * the last step's button.
  */
 
-type StepId = "welcome" | "signin" | "screen" | "accessibility" | "media" | "find" | "done";
+type StepId =
+  | "welcome"
+  | "signin"
+  | "screen"
+  | "accessibility"
+  | "media"
+  | "transcription"
+  | "dictation"
+  | "find"
+  | "done";
 
-// The local edition has no account, so no sign-in step.
+// The local edition has no account, so no sign-in step. Dictation is the
+// cloud edition only, where Talk and the dictionary are; on Windows it also
+// offers the recommended model's Download, to start it before the automatic
+// download that follows setup. The Transcription step is the cloud edition
+// on macOS only. It comes after the permission steps on purpose: granting
+// Screen Recording can make macOS ask for a quit and reopen, which would
+// stop a download started earlier.
 const STEPS: StepId[] = LOCAL_EDITION
   ? isWindows
     ? ["welcome", "media", "find", "done"]
     : ["welcome", "screen", "accessibility", "media", "find", "done"]
   : isWindows
-    ? ["welcome", "signin", "media", "find", "done"]
-    : ["welcome", "signin", "screen", "accessibility", "media", "find", "done"];
+    ? ["welcome", "signin", "media", "dictation", "find", "done"]
+    : ["welcome", "signin", "screen", "accessibility", "media", "transcription", "dictation", "find", "done"];
+
+/** Talk keys with a name in `shortcuts.talk.keys`; F-keys print as themselves. */
+const NAMED_TALK_KEYS = ["option", "right_option", "control", "right_control", "fn", "right_shift"] as const;
+type NamedTalkKey = (typeof NAMED_TALK_KEYS)[number];
+/** Keys Windows names in words (`shortcuts.talk.keysWindows`). */
+const WINDOWS_TALK_KEYS = ["control", "right_control", "right_shift"] as const;
+type WindowsTalkKey = (typeof WINDOWS_TALK_KEYS)[number];
 
 /** The local edition's stand-in for the account state: never signed in, and
  *  never asked to. */
@@ -423,6 +459,8 @@ export default function Onboarding() {
                 onNext={next}
               />
             )}
+            {step === "transcription" && <TranscriptionStep onBack={back} onNext={next} />}
+            {step === "dictation" && <DictationStep onBack={back} onNext={next} />}
             {step === "find" && <FindStep onBack={back} onNext={next} />}
             {step === "done" && (
               <DoneStep
@@ -555,7 +593,7 @@ function StepLayout({
           {visual}
         </div>
       )}
-      <div className={`min-h-0 flex-1 ${visual ? "mt-6" : ""}`}>
+      <div className={`min-h-0 flex-1 overflow-y-auto ${visual ? "mt-6" : ""}`}>
         {eyebrow && (
           <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-flash-600">{eyebrow}</p>
         )}
@@ -691,7 +729,7 @@ function WelcomeStep({ onNext }: { onNext: () => void }) {
       }
     >
       {LOCAL_EDITION
-        ? `Record your screen, camera and voice. The video stays on this ${deviceName}, and Clipy writes a transcript and an AREC that AI agents like Claude Code, Codex or Cursor can read. Let's get you set up.`
+        ? t("onboarding.welcome.bodyLocal", { device: deviceName })
         : t("onboarding.welcome.body")}
     </StepLayout>
   );
@@ -1034,6 +1072,352 @@ function MediaCard({
   );
 }
 
+function megabytes(bytes: number): string {
+  return `${Math.round(bytes / 1_000_000)} MB`;
+}
+
+/** Optional, never blocks setup: the recommended transcription model starts
+ *  downloading here by itself, in the background, under
+ *  the same guards as for existing users (no download during a take, on an
+ *  expensive or constrained network, or with too little disk; the Rust side
+ *  decides). Continue leaves it running. Cancel, or "Use Apple's built-in
+ *  instead", is remembered and it never starts by itself again; "Download
+ *  now" is an ordinary download the user asked for. */
+function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+  const t = useDesktopT();
+  const [status, setStatus] = useState<ModelAutoDownloadDto | null>(null);
+  const [fraction, setFraction] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const refresh = useCallback(() => {
+    getModelAutoDownload()
+      .then(setStatus)
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    let disposed = false;
+    const offs: Array<() => void> = [];
+    startModelAutoDownload()
+      .then((s) => !disposed && setStatus(s))
+      .catch((err) => !disposed && setError(String(err)));
+    void onModelAutoDownload((s) => !disposed && setStatus(s))
+      .then((off) => (disposed ? off() : offs.push(off)))
+      .catch(() => {});
+    void onTranscriptionModelProgress((event) => {
+      if (disposed) return;
+      if (event.state === "downloading") {
+        setFraction(event.fraction);
+        return;
+      }
+      // Installed or failed: the engine and the install may have changed
+      // (a Download now selects the model), so read the status again.
+      setFraction(null);
+      refresh();
+    })
+      .then((off) => (disposed ? off() : offs.push(off)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      offs.forEach((off) => off());
+    };
+  }, [refresh]);
+
+  const decline = (useApple: boolean) => {
+    setError(null);
+    declineModelAutoDownload(useApple)
+      .then(setStatus)
+      .catch((err) => setError(String(err)));
+  };
+  const downloadNow = (model: string) => {
+    setError(null);
+    setFraction(0);
+    downloadTranscriptionModel(model)
+      .catch((err) => {
+        const message = String(err);
+        if (!message.includes("cancelled")) setError(message);
+      })
+      .finally(() => {
+        setFraction(null);
+        refresh();
+      });
+  };
+
+  const model = status?.model;
+  const footer = (
+    <>
+      <BackButton onClick={onBack} />
+      <PrimaryButton onClick={onNext} autoFocus>
+        {t("onboarding.continue")}
+      </PrimaryButton>
+    </>
+  );
+  if (status && (!status.supported || !model)) {
+    return (
+      <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={t("onboarding.transcription.title")} footer={footer}>
+        <p>{t("onboarding.transcription.bodyApple")}</p>
+      </StepLayout>
+    );
+  }
+
+  const downloading = Boolean(status?.downloading) || fraction !== null;
+  const percent = Math.round((fraction ?? status?.fraction ?? 0) * 100);
+  const usingIt = Boolean(status && model && status.engine === model.id);
+  // Turned down: a Cancel or "Use Apple's built-in" (now or before), or an
+  // engine the user had already picked themselves.
+  const turnedDown = Boolean(
+    status && !status.installed && !downloading && status.state === "idle" && (status.declined || status.engineChosen),
+  );
+  let line: string;
+  if (!status || !model) line = t("onboarding.transcription.starting");
+  else if (usingIt) line = t("onboarding.transcription.ready", { model: model.label });
+  else if (status.installed) line = t("onboarding.transcription.downloaded");
+  else if (downloading) line = t("onboarding.transcription.downloading", { percent });
+  else if (status.state === "waiting" && status.reason === "busy") line = t("onboarding.transcription.waitingBusy");
+  else if (status.state === "waiting" && status.reason === "network") line = t("onboarding.transcription.waitingNetwork");
+  else if (status.state === "waiting" && status.reason === "disk")
+    line = t("onboarding.transcription.waitingDisk", { size: megabytes(model.sizeBytes * 3) });
+  else if (status.state === "waiting") line = t("onboarding.transcription.waitingRetry");
+  else if (status.gaveUp) line = t("onboarding.transcription.gaveUp");
+  else if (turnedDown)
+    line =
+      status.engine === "apple"
+        ? t("onboarding.transcription.declined", { model: model.label })
+        : t("onboarding.transcription.otherChosen");
+  else line = t("onboarding.transcription.starting");
+  const offerDownload =
+    Boolean(model && status && !status.installed && !downloading) &&
+    (turnedDown || status?.gaveUp || (status?.state === "waiting" && status.reason !== "busy"));
+  // A running download always has Cancel, whatever happened before (a
+  // Download now after the automatic retries gave up, or after a decline).
+  // With nothing running, Cancel turns down an automatic download that is
+  // starting or waiting.
+  const offerCancel = Boolean(
+    model && status && !status.installed && (downloading || (!turnedDown && !status.gaveUp)),
+  );
+  // A download the user started here (Download now) rather than the
+  // automatic one: cancelled like one in Settings.
+  const manualRunning = downloading && status?.state !== "downloading";
+
+  return (
+    <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={t("onboarding.transcription.title")} footer={footer}>
+      <p>
+        {model
+          ? t("onboarding.transcription.body", { model: model.label, size: megabytes(model.sizeBytes) })
+          : t("onboarding.transcription.bodyApple")}
+      </p>
+      {model && (
+        <div className="mt-4 rounded-xl border border-subtle bg-surface px-4 py-3" data-testid="model-download-card">
+          <div className="flex items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium text-ink-text">{model.label}</div>
+              <div role="status" className="text-[12px] leading-snug text-ink-secondary">
+                {line}
+              </div>
+            </div>
+            {status?.installed ? (
+              <GrantedBadge>{megabytes(model.sizeBytes)}</GrantedBadge>
+            ) : offerDownload ? (
+              <SecondaryButton onClick={() => downloadNow(model.id)}>
+                {t("onboarding.transcription.downloadNow")}
+              </SecondaryButton>
+            ) : offerCancel ? (
+              <SecondaryButton
+                onClick={() =>
+                  // A Download now the user started is cancelled like one
+                  // in Settings; the automatic one is turned down for good.
+                  manualRunning ? void cancelTranscriptionModelDownload(model.id) : decline(false)
+                }
+              >
+                {t("onboarding.transcription.cancel")}
+              </SecondaryButton>
+            ) : null}
+          </div>
+          {downloading && !status?.installed && (
+            <div
+              className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-row"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+            >
+              <div className="h-full rounded-full bg-flash-500 transition-[width] duration-300" style={{ width: `${Math.max(2, percent)}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+      {model && offerCancel && (
+        <button
+          type="button"
+          onClick={() => {
+            // Also stop a Download now still running: Apple means Apple.
+            if (manualRunning) void cancelTranscriptionModelDownload(model.id);
+            decline(true);
+          }}
+          className="mt-2 text-[12px] font-medium text-ink-secondary underline-offset-2 hover:text-ink-text hover:underline"
+        >
+          {t("onboarding.transcription.useApple")}
+        </button>
+      )}
+      {error && <p className="mt-2 text-[12px] text-flash-600">{error}</p>}
+    </StepLayout>
+  );
+}
+
+/** Optional: how dictation works and that Clipy learns the words you fix.
+ *  The switch is "Learn from my edits", on unless turned off here or in
+ *  Settings. Never blocks setup. */
+function DictationStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+  const t = useDesktopT();
+  const [dictateKey, setDictateKey] = useState<TalkKey | null>(null);
+  const [learning, setLearning] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    getTalkSettings()
+      .then((talk) => setDictateKey(talk.dictateKey))
+      .catch(() => {});
+    getTranscriptionDictionary()
+      .then((dictionary) => setLearning(dictionary.learnFromEdits))
+      .catch(() => {});
+  }, []);
+  const toggle = (enabled: boolean) => {
+    setSaving(true);
+    setError(null);
+    setTranscriptionDictionaryLearning(enabled)
+      .then((dictionary) => setLearning(dictionary.learnFromEdits))
+      .catch((err) => setError(String(err)))
+      .finally(() => setSaving(false));
+  };
+  const keyName =
+    dictateKey && dictateKey !== "off"
+      ? isWindows && (WINDOWS_TALK_KEYS as readonly string[]).includes(dictateKey)
+        ? t(`shortcuts.talk.keysWindows.${dictateKey as WindowsTalkKey}`)
+        : (NAMED_TALK_KEYS as readonly string[]).includes(dictateKey)
+          ? t(`shortcuts.talk.keys.${dictateKey as NamedTalkKey}`)
+          : dictateKey.toUpperCase()
+      : null;
+  return (
+    <StepLayout
+      eyebrow={t("onboarding.dictation.eyebrow")}
+      title={t("onboarding.dictation.title")}
+      footer={
+        <>
+          <BackButton onClick={onBack} />
+          <PrimaryButton onClick={onNext} autoFocus>
+            {t("onboarding.continue")}
+          </PrimaryButton>
+        </>
+      }
+    >
+      {keyName ? (
+        <p>
+          {t("onboarding.dictation.holdBefore")}{" "}
+          <kbd className="min-w-[26px] rounded-md border border-strong bg-surface px-1.5 py-0.5 text-center font-sans text-[12px] font-semibold text-ink-text shadow-[0_1px_0_#d0cabe]">
+            {keyName}
+          </kbd>{" "}
+          {t("onboarding.dictation.holdAfter")}
+        </p>
+      ) : (
+        dictateKey === "off" && <p>{t("onboarding.dictation.keyOff")}</p>
+      )}
+      {/* Windows: Dictate needs the downloaded model, and Learn from my
+          edits reads the field through macOS Accessibility only. */}
+      {isWindows ? (
+        <WindowsModelDownload />
+      ) : (
+        <>
+          <p className="mt-2">{t("onboarding.dictation.learnBody")}</p>
+          <DictationExample />
+        </>
+      )}
+      {!isWindows && learning !== null && (
+        <div className="mt-3 flex items-start gap-3 rounded-xl border border-subtle bg-surface px-3 py-2.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-medium text-ink-text">
+              {t("settings.transcription.dictionary.learnTitle")}
+            </div>
+            <div className="text-[12px] leading-snug text-ink-secondary">{t("onboarding.dictation.learnHint")}</div>
+          </div>
+          <Switch
+            checked={learning}
+            onChange={toggle}
+            disabled={saving}
+            label={t("settings.transcription.dictionary.learnTitle")}
+          />
+        </div>
+      )}
+      {error && <p className="mt-2 text-[12px] text-flash-600">{error}</p>}
+    </StepLayout>
+  );
+}
+
+/** Windows onboarding: Dictate turns words into text with a model on this
+ *  PC, so offer the recommended one right here. It also downloads by itself
+ *  about 90 s after setup (`model_auto_download`); this button only starts
+ *  it sooner. */
+function WindowsModelDownload() {
+  const t = useDesktopT();
+  const [model, setModel] = useState<TranscriptionModelDto | null>(null);
+  const [fraction, setFraction] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const refresh = useCallback(() => {
+    getTranscriptionSettings()
+      .then((settings) => setModel(settings.models.find((m) => m.recommended) ?? null))
+      .catch(() => setModel(null));
+  }, []);
+  useEffect(refresh, [refresh]);
+  useEffect(() => {
+    const unlisten = onTranscriptionModelProgress((event) => {
+      if (event.state === "downloading") setFraction(event.fraction);
+      else {
+        setFraction(null);
+        refresh();
+      }
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [refresh]);
+  if (!model) return null;
+  const start = () => {
+    setError(null);
+    setFraction(0);
+    downloadTranscriptionModel(model.id)
+      .catch((err) => {
+        const message = String(err);
+        if (!message.includes("cancelled")) setError(message);
+      })
+      .finally(() => {
+        setFraction(null);
+        refresh();
+      });
+  };
+  const size = `${Math.round(model.sizeBytes / 1_000_000)} MB`;
+  return (
+    <div className="mt-3 rounded-xl border border-subtle bg-surface px-3 py-2.5">
+      <p className="text-[13px] text-ink-text">{t("onboarding.dictation.modelWindows")}</p>
+      <div className="mt-2 flex items-center gap-3">
+        <span className="min-w-0 flex-1 text-[12px] text-ink-secondary">
+          {model.installed
+            ? t("settings.transcription.model.installed", { size })
+            : fraction !== null
+              ? t("settings.transcription.model.downloading", { percent: Math.round(fraction * 100) })
+              : `${model.label} · ${t("settings.transcription.model.size", { size })}`}
+        </span>
+        {!model.installed && fraction === null && (
+          <button
+            type="button"
+            onClick={start}
+            className="text-[13px] font-medium text-sheet-link hover:underline"
+          >
+            {t("settings.transcription.model.download")}
+          </button>
+        )}
+      </div>
+      {error && <p className="mt-1 text-[12px] text-flash-600">{error}</p>}
+    </div>
+  );
+}
+
 function FindStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
   const t = useDesktopT();
   const rich = useTranslations("desktop");
@@ -1235,7 +1619,11 @@ function DoneStep({
         </span>
         <p>
           {!blocked
-            ? t(LOCAL_EDITION ? "onboarding.done.readyLocal" : "onboarding.done.ready")
+            ? t(
+                LOCAL_EDITION
+                  ? "onboarding.done.readyLocal"
+                  : "onboarding.done.ready",
+              )
             : missingRow
               ? t("onboarding.done.missing")
               : isMacOS
@@ -1353,8 +1741,12 @@ function WelcomeVisual() {
         </div>
       </div>
       <div className="onb-float absolute right-8 top-9 rounded-lg border border-subtle bg-surface px-3 py-2 shadow-pop">
-        <p className="text-[11px] font-semibold text-ink-text">{LOCAL_EDITION ? "AREC saved" : t("onboarding.visuals.linkCopied")}</p>
-        <p className="text-[11px] text-ink-secondary">{LOCAL_EDITION ? "recording.arec" : "clipy.online/video/…"}</p>
+        <p className="text-[11px] font-semibold text-ink-text">{LOCAL_EDITION ? t("onboarding.visuals.arecSaved") : t("onboarding.visuals.linkCopied")}</p>
+        <p className="text-[11px] text-ink-secondary">
+          {LOCAL_EDITION
+            ? "recording.arec"
+            : "clipy.online/video/…"}
+        </p>
       </div>
       <div className="onb-float-delayed absolute bottom-8 right-10 flex items-center gap-2 rounded-lg border border-subtle bg-surface px-3 py-2 shadow-pop">
         <span className="flex h-5 w-5 items-center justify-center rounded-md bg-ink-950 text-[11px] font-bold text-white">{">_"}</span>
@@ -1439,6 +1831,34 @@ function SettingsVisual({ pane, on }: { pane: string; on: boolean }) {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+// A dictated line with a misheard name fixed by hand, and the suggestion
+// Clipy then offers. Inline and compact: the setup window is a fixed 540px
+// tall, and the step's switch has to stay above the footer.
+function DictationExample() {
+  const t = useDesktopT();
+  return (
+    <div className="mt-3 flex items-center gap-3 rounded-xl border border-subtle bg-canvas px-3 py-2 text-[12px] leading-snug">
+      <span className="min-w-0 flex-1 text-ink-text">
+        {t("onboarding.visuals.dictation.before")}{" "}
+        <span className="text-ink-secondary line-through decoration-flash-500 decoration-2">
+          {t("onboarding.visuals.dictation.heard")}
+        </span>{" "}
+        <span className="rounded bg-flash-500/15 px-1 font-semibold text-flash-600">
+          {t("onboarding.visuals.dictation.fixed")}
+        </span>
+        {t("onboarding.visuals.dictation.after")}
+      </span>
+      <span aria-hidden="true" className="text-ink-secondary">
+        →
+      </span>
+      <span className="onb-pop flex shrink-0 items-center gap-1.5 rounded-lg border border-subtle bg-surface px-2 py-1 text-ink-text shadow-sm">
+        <ClipyMark size={14} />
+        {t("onboarding.visuals.dictation.suggestion")}
+      </span>
     </div>
   );
 }

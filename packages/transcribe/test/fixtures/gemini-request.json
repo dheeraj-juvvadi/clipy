@@ -1,0 +1,41 @@
+{
+  "contents": [
+    {
+      "role": "user",
+      "parts": [
+        {
+          "inline_data": {
+            "mime_type": "audio/wav",
+            "data": "<WAV>"
+          }
+        },
+        {
+          "text": "Transcribe all speech in this audio, verbatim, in the language spoken. Answer with JSON only: {\"language\": \"<ISO 639-1 code>\", \"segments\": [{\"start\": <seconds>, \"end\": <seconds>, \"text\": \"<words>\"}]}. Times are seconds from the start of this audio. Make one segment per sentence or per pause, at most 15 seconds each, in order. If there is no speech, answer {\"segments\": []}."
+        }
+      ]
+    }
+  ],
+  "generationConfig": {
+    "temperature": 0,
+    "responseMimeType": "application/json",
+    "responseSchema": {
+      "type": "OBJECT",
+      "properties": {
+        "language": { "type": "STRING" },
+        "segments": {
+          "type": "ARRAY",
+          "items": {
+            "type": "OBJECT",
+            "properties": {
+              "start": { "type": "NUMBER" },
+              "end": { "type": "NUMBER" },
+              "text": { "type": "STRING" }
+            },
+            "required": ["start", "end", "text"]
+          }
+        }
+      },
+      "required": ["segments"]
+    }
+  }
+}

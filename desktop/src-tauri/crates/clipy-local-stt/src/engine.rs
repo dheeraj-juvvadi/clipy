@@ -11,6 +11,10 @@ pub(crate) struct PieceAnswer {
     pub tokens: Vec<String>,
     pub timestamps: Vec<f64>,
     pub lang: Option<String>,
+    /// Timed segments, seconds from the start of the piece, for engines that
+    /// report segment times rather than token times (whisper.cpp). When set,
+    /// they are used instead of `tokens` and `text`.
+    pub segments: Vec<crate::chunking::RelativeSegment>,
 }
 
 impl PieceAnswer {
@@ -53,6 +57,7 @@ impl PieceAnswer {
             tokens,
             timestamps,
             lang,
+            segments: Vec::new(),
         })
     }
 }
@@ -69,6 +74,7 @@ mod real {
 
     use super::PieceAnswer;
     use crate::audio::SAMPLE_RATE;
+    use crate::hotwords::{hotword_lines, HOTWORDS_SCORE};
     use crate::models::{model_file_paths, LocalModelId};
 
     pub(crate) struct Recognizer {
@@ -87,7 +93,14 @@ mod real {
     }
 
     impl Recognizer {
-        pub fn new(model: LocalModelId, dir: &Path, threads: i32) -> Result<Self, String> {
+        /// `words` is the dictionary to prefer; only the transducers
+        /// (`EnglishWords`, `ParakeetEn`) use it.
+        pub fn new(
+            model: LocalModelId,
+            dir: &Path,
+            threads: i32,
+            words: &[String],
+        ) -> Result<Self, String> {
             let paths = model_file_paths(model, dir);
             let path_of = |name: &str| -> Result<String, String> {
                 let p = paths
@@ -114,10 +127,32 @@ mod real {
             cfg.decoding_method = cstr("greedy_search", &mut keep)?;
             cfg.max_active_paths = 4;
             cfg.ctc_fst_decoder_config.max_active = 3000;
+            // Deleted once the recognizer has read it (sherpa-onnx loads
+            // hotwords while it is created), and on every early return.
+            let mut hotwords_file: Option<TempFile> = None;
             match model {
                 LocalModelId::EnglishFast => {
                     cfg.model_config.nemo_ctc.model =
                         cstr(&path_of("model.int8.onnx")?, &mut keep)?;
+                }
+                LocalModelId::EnglishWords | LocalModelId::ParakeetEn => {
+                    cfg.model_config.transducer.encoder =
+                        cstr(&path_of("encoder.int8.onnx")?, &mut keep)?;
+                    cfg.model_config.transducer.decoder =
+                        cstr(&path_of("decoder.int8.onnx")?, &mut keep)?;
+                    cfg.model_config.transducer.joiner =
+                        cstr(&path_of("joiner.int8.onnx")?, &mut keep)?;
+                    cfg.model_config.model_type = cstr("nemo_transducer", &mut keep)?;
+                    let tokens = std::fs::read_to_string(path_of("tokens.txt")?)
+                        .map_err(|_| "the model's tokens could not be read".to_string())?;
+                    let lines = hotword_lines(words, &tokens);
+                    if !lines.is_empty() {
+                        let file = TempFile::write(&(lines.join("\n") + "\n"))?;
+                        cfg.decoding_method = cstr("modified_beam_search", &mut keep)?;
+                        cfg.hotwords_file = cstr(file.path_str()?, &mut keep)?;
+                        cfg.hotwords_score = HOTWORDS_SCORE;
+                        hotwords_file = Some(file);
+                    }
                 }
                 LocalModelId::Multilingual => {
                     cfg.model_config.whisper.encoder =
@@ -128,10 +163,14 @@ mod real {
                     cfg.model_config.whisper.task = cstr("transcribe", &mut keep)?;
                     cfg.model_config.whisper.tail_paddings = -1;
                 }
+                LocalModelId::WhisperSmall => {
+                    return Err("whisper-small runs through whisper.cpp, not sherpa-onnx".into());
+                }
             }
             // SAFETY: cfg and the strings it points at (`keep`) outlive the call.
             let ptr = unsafe { sys::SherpaOnnxCreateOfflineRecognizer(&cfg) };
             drop(keep);
+            drop(hotwords_file);
             if ptr.is_null() {
                 return Err("the speech model could not be loaded".into());
             }
@@ -168,6 +207,47 @@ mod real {
         }
     }
 
+    /// The hotwords list, written owner-only to the temp folder for the
+    /// moment sherpa-onnx reads it, then removed.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn write(contents: &str) -> Result<Self, String> {
+            use std::io::Write;
+            let path = std::env::temp_dir().join(format!(
+                "clipy-hotwords-{}-{}.txt",
+                std::process::id(),
+                crate::util::random_hex()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&path)
+                .map_err(|_| "could not write the word list".to_string())?;
+            let written = file.write_all(contents.as_bytes());
+            let me = TempFile(path);
+            written.map_err(|_| "could not write the word list".to_string())?;
+            Ok(me)
+        }
+
+        fn path_str(&self) -> Result<&str, String> {
+            self.0
+                .to_str()
+                .ok_or_else(|| "the temp folder path is not valid UTF-8".to_string())
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     impl Drop for Recognizer {
         fn drop(&mut self) {
             // SAFETY: created by SherpaOnnxCreateOfflineRecognizer, destroyed once.
@@ -186,6 +266,7 @@ impl Recognizer {
         _model: crate::models::LocalModelId,
         _dir: &std::path::Path,
         _threads: i32,
+        _words: &[String],
     ) -> Result<Self, String> {
         Err("this build has no local speech engine".into())
     }

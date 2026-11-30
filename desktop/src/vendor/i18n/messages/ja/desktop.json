@@ -4,6 +4,7 @@
       "openClipy": "Clipy を開く",
       "quit": "Clipy を終了",
       "whatsNew": "新機能…",
+      "settings": "設定…",
       "showPointer": "ポインタを表示（{shortcut}）",
       "signIn": "Clipy にサインイン…",
       "startRecording": "録画を開始",
@@ -41,16 +42,29 @@
       "recoveryMany": "未完了の録画が {count} 件、このコンピューターに保存されています。Clipy を開いてアップロードするか破棄してください。",
       "clipboardCopiedOnly": "コピーしました。Clipy が貼り付けられなかったので、{key} を押してください。",
       "linkCopied": "動画リンクを作成し、クリップボードにコピーしました。",
-      "linkReady": "動画リンクの準備ができました。"
+      "linkReady": "動画リンクの準備ができました。",
+      "talkTitle": "エージェントに話しかける",
+      "talkStartFailed": "Clipy は録画を開始できませんでした: {reason}",
+      "talkStopFailed": "Clipy はこの録画を完了できませんでした。ローカル録画に保存されています。",
+      "talkNoWords": "音声が聞き取れなかったため、何も貼り付けませんでした。録画はローカル録画に保存されています。",
+      "talkCopiedOnly": "コピーしました。⌘V で貼り付けてください。システム設定のプライバシーとセキュリティ、アクセシビリティで Clipy をオンにすると自動で貼り付けます。",
+      "dictateNoWords": "音声が聞き取れなかったため、何も貼り付けませんでした。",
+      "dictateStartFailed": "Clipy は音声入力を開始できませんでした: {reason}",
+      "dictateFailed": "Clipy はこの音声入力を文字にできなかったため、何も貼り付けませんでした。",
+      "dictateInterrupted": "録画が始まったため音声入力を停止しました。何も貼り付けていません。",
+      "dictateNeedsModelWindows": "音声入力はこの PC 上で話した言葉を文字にします。Clipy の設定の文字起こしで文字起こしモデルをダウンロードしてから、もう一度キーを押し続けてください。",
+      "talkCopiedOnlyWindows": "コピーしました。Ctrl+V で貼り付けてください。"
     },
     "windowTitles": {
       "whatsNew": "Clipy の新機能",
+      "settings": "Clipy の設定",
       "selectWindow": "ウィンドウを選択",
       "clipboard": "クリップボード履歴",
       "annotate": "スクリーンショットに注釈",
       "welcome": "Clipy へようこそ",
       "notes": "メモ",
-      "localRecording": "Clipy の録画"
+      "localRecording": "Clipy の録画",
+      "dictation": "Clipy 音声入力"
     },
     "agentConsent": {
       "title": "Clipy：AI エージェントによる録画を許可しますか？",
@@ -81,11 +95,22 @@
       "windowOffscreen": "そのウィンドウは画面上にありません。表示される位置に移動してから、もう一度お試しください。",
       "micStartFailedWindows": "Clipy がマイクを開始できなかったため、この録画にはマイクの音声がありません。設定 > プライバシーとセキュリティ > マイク を開いてデスクトップ アプリにマイクの使用を許可するか、別のマイクを選んでください。",
       "micSilentWindows": "マイクの入力が検出されません。マイクがミュートになっていないこと、設定 > プライバシーとセキュリティ > マイク で許可されていることを確認するか、別の入力を選んでください。",
-      "micStoppedWindows": "マイクの入力が検出されません。マイクからの音声が止まりました。接続されていることを確認するか、別の入力を選んでください。"
+      "micStoppedWindows": "マイクの入力が検出されません。マイクからの音声が止まりました。接続されていることを確認するか、別の入力を選んでください。",
+      "talkKeyUnsupported": "キーを1つだけ使ってください: Option、右 Option、Control、Fn、右 Shift、または F1 から F20。文字キーは押している間に入力されてしまい、Command を押していると Control でハイライトできません。",
+      "dictationMicUnavailable": "マイクを開けませんでした。Clipy の録画設定で選んだマイクと、システム設定のプライバシーとセキュリティにあるマイクへのアクセスを確認してください。",
+      "talkKeyInUse": "そのキーはもう一方の録り方で使われています(Option には右 Option も含まれます)。別のキーを選ぶか、先にそちらで解除してください。",
+      "dictationMicUnavailableWindows": "マイクを開けませんでした。Clipy の録画設定で選んだマイクと、Windows の設定のプライバシーとセキュリティ、マイクでアクセスがオンになっているかを確認してください。",
+      "talkKeyUnsupportedWindows": "キーを1つだけ使ってください: Ctrl、右 Ctrl、右 Shift、または F1 から F20。文字キーは押している間に入力されてしまい、Alt は離すとアプリのメニューが開き、Windows キーは Win+H などの Windows のショートカットに使われます。"
     }
   },
   "app": {
     "loading": "Clipy を読み込み中…",
+    "localEditionMismatch": {
+      "title": "Clipy Local のビルドが一致していません",
+      "body": "ウィンドウは Clipy Local 用にビルドされていますが、実行中のアプリは {binary} です。両方を同じエディションにそろえるには、pnpm tauri:build（または pnpm tauri:dev）で再ビルドしてください。",
+      "official": "公式の {app} アプリ",
+      "older": "旧バージョンの {app}"
+    },
     "firstLaunchUpdate": {
       "title": "最新の Clipy を取得しています",
       "body": "Clipy {version} が公開されています。最新バージョンで始められるよう、いまダウンロードしています。",
@@ -121,6 +146,7 @@
     "openingSignIn": "サインインを開いています…",
     "signInToRecord": "サインインしてローカルに録画",
     "totalOnDevice": "この {device} に {size} · 保持しない録画は {days} 日後に削除",
+    "totalOnDeviceNever": "この {device} に {size} · 自動では削除されません",
     "windowsAudio": "音声は Clipy のサーバーで文字起こしされ、その後サーバーから削除されます。動画はこの PC に残ります。",
     "hidePrevious": "以前の録画を非表示",
     "previous": "以前の録画（{count}）",
@@ -243,7 +269,16 @@
     "clipboardClash": "{app} も {hotkey} で開くため、Clipy ではなくそちらがキーを受け取る場合があります。{app} をアンインストールするか、ショートカットでクリップボード用に別のキーを選んでください。",
     "shortcutsHint": "フィールドをクリックしてキーを押してください。",
     "localInfo": "ローカル録画とその AREC コンテキストは、この {device} の Clipy フォルダーに保存され、保持しない場合は {days} 日後に削除されます。クラウド録画は、アップロードが終わるまでだけローカルにコピーを残します。",
+    "localEditionInfo": "ローカル録画とその AREC コンテキストは、この {device} の Clipy フォルダーに保存され、保持しない場合は {days} 日後に削除されます。",
+    "localEditionInfoNever": "ローカル録画とその AREC コンテキストは、この {device} の Clipy フォルダーに保存され、自動では削除されません。",
+    "localInfoNever": "ローカル録画とその AREC コンテキストは、この {device} の Clipy フォルダーに保存され、自動では削除されません。クラウド録画は、アップロードが終わるまでだけローカルにコピーを残します。",
     "localInfoWindows": "Local AI は音声を Clipy のサーバーで文字起こしし、その後サーバーから削除します。動画はこの PC から出ません。",
+    "retention": {
+      "title": "ローカル録画の保存期間",
+      "subtitle": "保持しない古い録画はゴミ箱に移動します。",
+      "days": "{days} 日",
+      "never": "削除しない"
+    },
     "openArec": {
       "title": "AREC の準備ができたら開く",
       "subtitle": "ローカル録画は終わるとすぐにビューアーで開きます。オフの場合はウィンドウは開きませんが、AREC のパスはどちらの場合もコピーされ、エージェントにすぐ貼り付けられます。"
@@ -561,6 +596,7 @@
     "startWithCountdown": "{label}（{seconds} 秒）",
     "starting": "開始中…",
     "openSite": "clipy.online を開く",
+    "openLocalProject": "Clipy Local のプロジェクトを開く",
     "captureMode": "キャプチャモード",
     "recordVideo": "動画を録画",
     "takeScreenshot": "スクリーンショットを撮る",
@@ -585,6 +621,8 @@
       "local": "Local AI",
       "localShort": "この {device} に保存",
       "localHint": "動画と AREC をこの {device} に保存します",
+      "localEditionShort": "この {device} に保存",
+      "localEditionHint": "動画、AREC、文字起こしはこの {device} に保存されます",
       "whatLocal": "Local AI でできること",
       "preferences": "録画の環境設定"
     },
@@ -642,7 +680,8 @@
     "smaller": "文字を小さく",
     "larger": "文字を大きく",
     "hide": "メモを隠す",
-    "placeholder": "話すポイント、リンク、いつも言い忘れるあのこと…"
+    "placeholder": "話すポイント、リンク、いつも言い忘れるあのこと…",
+    "privacyFooter": "このメモは自分にだけ表示されます。録画には映りません。"
   },
   "webcamControls": {
     "small": "カメラ（小）",
@@ -730,6 +769,7 @@
     "failed": "Web カメラを開始できませんでした。システム設定 > プライバシー > カメラ を確認してください。"
   },
   "areaSelect": {
+    "adjustHint": "角をドラッグしてサイズ変更、内側をドラッグして移動 — Enter で確定、Esc でキャンセル",
     "video": {
       "title": "カスタムサイズで録画",
       "hint": "描いたサイズのとおりに録画します。Esc でキャンセル。",
@@ -907,6 +947,7 @@
       "screenshotBusy": "注釈用のスクリーンショットがすでに開いています。",
       "screenshotFailed": "スクリーンショットに失敗しました：{error}",
       "screenshotNote": "［アップロード］を押さない限り、何もアップロードされません",
+      "screenshotNoteLocal": "このコンピューターからデータが送信されることはありません",
       "annotatingOff": "注釈はオフです",
       "annotatingOffBody": "スクリーンショットはそのままクリップボードにコピーされます。先にマークアップするには「コピー前に注釈を付ける」をオンにしてください。",
       "annotatingTurnOn": "注釈をオンにする",
@@ -964,7 +1005,8 @@
       "eyebrow": "Clipy へようこそ",
       "title": "一度録画すれば、誰でも、エージェントでも理解できます。",
       "start": "はじめる",
-      "body": "画面、カメラ、声を録画すると、停止した瞬間にリンクが手に入り、録画を読める形のコンテキストとして Claude Code や Codex に渡せます。さっそくセットアップしましょう。"
+      "body": "画面、カメラ、声を録画すると、停止した瞬間にリンクが手に入り、録画を読める形のコンテキストとして Claude Code や Codex に渡せます。さっそくセットアップしましょう。",
+      "bodyLocal": "画面、カメラ、音声を録画できます。動画はこの {device} に保存され、Clipy が Claude Code、Codex、Cursor などの AI エージェントで読める文字起こしと AREC を作成します。セットアップを始めましょう。"
     },
     "signIn": {
       "title": "Clipy にサインイン",
@@ -1060,6 +1102,7 @@
     },
     "visuals": {
       "linkCopied": "リンクをコピーしました",
+      "arecSaved": "AREC を保存しました",
       "agentRead": "エージェントが読み取りました",
       "settings": {
         "general": "一般",
@@ -1115,6 +1158,7 @@
     "filterLabel": "表示",
     "clearAll": "すべて消去",
     "clearAllTitle": "お気に入りは残ります",
+    "clearAllConfirm": "{count, plural, other {# 件を削除}}",
     "hint": "{hotkey} で開きました。このキーをプレーンテキストの貼り付けに使うアプリもあります。Clipy の設定 → 環境設定 → ショートカット で変更できます。",
     "dismissHint": "ヒントを閉じる",
     "headings": {

@@ -77,11 +77,14 @@ export function resizeRect(
 }
 
 export function roundRect(rect: Rect): Rect {
+  // Round the edges so a fractional origin cannot push the far edge off-screen.
+  const x = Math.round(rect.x);
+  const y = Math.round(rect.y);
   return {
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height),
+    x,
+    y,
+    width: Math.round(rect.x + rect.width) - x,
+    height: Math.round(rect.y + rect.height) - y,
   };
 }
 
@@ -110,8 +113,8 @@ interface DisplayLike {
   height: number;
 }
 
-/** The display whose bounds contain `point` (global coordinates), if any. A
- *  point on a shared edge resolves to the first display listed. */
+/** The display containing `point` in global coordinates. Right and bottom
+ *  edges are exclusive. The first match wins on overlapping displays. */
 export function displayContaining<D extends DisplayLike>(displays: readonly D[], point: Point | null): D | null {
   if (!point) return null;
   return (

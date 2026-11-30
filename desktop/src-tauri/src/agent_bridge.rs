@@ -2,16 +2,15 @@
 //! via `clipy record --source mac-screen` / `clipy session … `) trigger real
 //! screen recordings through the running Clipy app.
 //!
-//! Transport: a Unix domain socket (NOT localhost HTTP — a UDS is unreachable
-//! from browser pages, which removes the DNS-rebinding/CORS attack class
-//! entirely). Protocol: one JSON
+//! Transport: a Unix domain socket or a local Windows named pipe. Protocol: one JSON
 //! request line per connection, one JSON response line back, connection
-//! closes. Discovery: `agent-bridge.json` next to the socket in the app data
-//! dir, written atomically with 0600 permissions, containing
+//! closes. Discovery: `agent-bridge.json` in the edition's discovery directory,
+//! written atomically with user-only permissions, containing
 //! `{socketPath, token, pid, appVersion, protocolVersion}`.
 //!
 //! Security model (layered):
-//! - the socket + discovery file are 0600 — only the same user can connect;
+//! - the endpoint and discovery file are 0600 on Unix; on Windows their
+//!   protected DACL grants access only to the process user's SID;
 //! - a per-launch random bearer token must accompany every request (second
 //!   factor against fd-passing/inherited-handle surprises);
 //! - the FIRST agent-triggered start shows a blocking in-app consent dialog
@@ -52,7 +51,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+mod windows_pipe;
+#[cfg(windows)]
+use windows_pipe::{write_discovery_file, PipeListener};
 
 use crate::auth::AuthState;
 use crate::recording::RecordingController;
@@ -324,6 +325,7 @@ fn random_token() -> String {
 }
 
 /// Atomic 0600 write: temp file in the same dir, fsync, rename.
+#[cfg(not(windows))]
 fn write_discovery_file(path: &Path, contents: &str) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     {
@@ -375,7 +377,9 @@ async fn run(app: AppHandle) -> Result<()> {
     #[cfg(unix)]
     let (address, listener) = bind_socket(&data_dir)?;
     #[cfg(windows)]
-    let (address, listener) = bind_pipe()?;
+    let mut listener = PipeListener::bind()?;
+    #[cfg(windows)]
+    let address = &listener.name;
 
     let token = random_token();
     // The discovery file lives at a FIXED, bundle-id-independent path, the
@@ -390,7 +394,7 @@ async fn run(app: AppHandle) -> Result<()> {
     std::fs::create_dir_all(&discovery_dir).context("create bridge discovery dir")?;
     let discovery_path = discovery_dir.join("agent-bridge.json");
     let discovery = serde_json::to_string_pretty(&BridgeDiscovery {
-        socket_path: &address,
+        socket_path: address.as_str(),
         token: &token,
         pid: std::process::id(),
         app_version: env!("CARGO_PKG_VERSION"),
@@ -407,7 +411,9 @@ async fn run(app: AppHandle) -> Result<()> {
     #[cfg(unix)]
     return serve_socket(app, token, listener).await;
     #[cfg(windows)]
-    return serve_pipe(app, token, address, listener).await;
+    loop {
+        spawn_connection(&app, &token, listener.accept().await?);
+    }
 }
 
 /// The socket lives in the app data dir and is 0600, so only this user can
@@ -442,48 +448,9 @@ async fn serve_socket(app: AppHandle, token: String, listener: UnixListener) -> 
     }
 }
 
-/// A random name per launch, so another program cannot guess it and create the
-/// pipe first; `first_pipe_instance` fails if one did anyway. Remote clients
-/// are refused. The default pipe security lets only this user, SYSTEM and
-/// administrators write, and every request still needs the token from the
-/// discovery file, which sits in this user's own `%APPDATA%`.
-#[cfg(windows)]
-fn bind_pipe() -> Result<(String, NamedPipeServer)> {
-    let name = pipe_name(EDITION, &random_token()[..16]);
-    let server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&name)
-        .context("create agent bridge pipe")?;
-    Ok((name, server))
-}
-
 #[cfg(any(windows, test))]
 fn pipe_name(edition: &str, suffix: &str) -> String {
     format!(r"\\.\pipe\clipy-agent-bridge-{edition}-{suffix}")
-}
-
-/// A named pipe serves one client per instance: hand the connected instance
-/// to its own task and open the next one before waiting again.
-#[cfg(windows)]
-async fn serve_pipe(
-    app: AppHandle,
-    token: String,
-    name: String,
-    mut server: NamedPipeServer,
-) -> Result<()> {
-    loop {
-        let connected = server.connect().await;
-        let next = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&name)
-            .context("create the next agent bridge pipe instance")?;
-        let client = std::mem::replace(&mut server, next);
-        match connected {
-            Ok(()) => spawn_connection(&app, &token, client),
-            Err(err) => tracing::warn!("agent bridge pipe connect error: {err}"),
-        }
-    }
 }
 
 #[cfg(any(unix, windows))]
@@ -494,16 +461,21 @@ where
     let app = app.clone();
     let token = token.to_string();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = handle_connection(app, token, stream).await {
+        if let Err(err) = handle_connection(stream, &token, |req| dispatch(&app, req)).await {
             tracing::debug!("agent bridge connection error: {err:#}");
         }
     });
 }
 
 #[cfg(any(unix, windows))]
-async fn handle_connection<S>(app: AppHandle, token: String, stream: S) -> Result<()>
+async fn handle_connection<S, F>(
+    stream: S,
+    token: &str,
+    dispatch: impl FnOnce(BridgeRequest) -> F,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite,
+    F: std::future::Future<Output = String>,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half).take(64 * 1024); // request size cap
@@ -512,24 +484,8 @@ where
 
     let response = match serde_json::from_str::<BridgeRequest>(line.trim()) {
         Err(_) => err_json("bad_request", "request must be one JSON line"),
-        Ok(req) => {
-            // Constant-shape token check; per-launch random token.
-            if req.token != token {
-                err_json("unauthorized", "bad or missing bridge token")
-            } else if req.cmd == "status" {
-                // Read-only: must stay answerable while a stop/upload holds
-                // the command lock, or health polling would hang.
-                cmd_status(&app)
-            } else if req.cmd == "sources" {
-                // Also read-only — an agent enumerating windows must not block
-                // behind an in-flight stop/upload.
-                cmd_sources().await
-            } else {
-                // Serialize all MUTATING commands: no start/stop/mark races.
-                let _guard = COMMAND_LOCK.lock().await;
-                dispatch(&app, req).await
-            }
-        }
+        Ok(req) if req.token != token => err_json("unauthorized", "bad or missing bridge token"),
+        Ok(req) => dispatch(req).await,
     };
 
     write_half.write_all(response.as_bytes()).await.ok();
@@ -543,9 +499,14 @@ where
 // ---------------------------------------------------------------------------
 
 async fn dispatch(app: &AppHandle, req: BridgeRequest) -> String {
+    // Read-only commands stay answerable while a stop holds the command lock.
     match req.cmd.as_str() {
-        "status" => cmd_status(app),
-        "sources" => cmd_sources().await,
+        "status" => return cmd_status(app),
+        "sources" => return cmd_sources().await,
+        _ => {}
+    }
+    let _guard = COMMAND_LOCK.lock().await;
+    match req.cmd.as_str() {
         "start" => cmd_start(app, req).await,
         "mark" => cmd_mark(req),
         "stop" => cmd_stop(app).await,
@@ -612,6 +573,9 @@ async fn agent_preflight(app: &AppHandle, mode: RecordingMode) -> Result<(), Str
 }
 
 async fn cmd_start(app: &AppHandle, req: BridgeRequest) -> String {
+    if let Err(message) = crate::capture::ensure_supported() {
+        return err_json("start_failed", &message);
+    }
     let mode = agent_mode(req.local);
     let bearer = match agent_bearer(app, mode) {
         Ok(token) => token,
@@ -1195,7 +1159,9 @@ mod tests {
             bytes: 0,
             kept: false,
             expires_at_ms: None,
+            recorded_at_ms: 0,
             arec_copied: false,
+            title: None,
         }
     }
 

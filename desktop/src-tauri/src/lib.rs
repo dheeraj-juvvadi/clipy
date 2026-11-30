@@ -31,8 +31,16 @@ mod keychain;
 mod login_item;
 mod notes_window;
 mod clipboard_history;
+// Every Talk take's text, kept locally for the Transcribe tab.
+mod dictation_history;
+// The Copy pop-up when a Talk take's paste may not have landed.
+mod paste_fallback;
+// "Added to your dictionary" with Undo, after Learn from my edits adds words.
+mod learned_toast;
 mod onboarding;
 mod whats_new;
+// The full Settings window, beside the popover's Settings sheet.
+mod settings_window;
 #[cfg(target_os = "macos")]
 mod repeat_error;
 mod screenshot;
@@ -98,11 +106,33 @@ mod pointer;
 // Talk to your agent: hold a key, talk and point, let go, and the words and
 // the Local AREC path are pasted where you were typing.
 mod talk;
+// Dictation for the Dictate key: the microphone only, no recording.
+mod dictation;
 
 // Settings → Transcription: Apple Speech or a downloaded open-source model.
 mod transcription_models;
+// Which model is the default (by hardware on the Mac, by language on
+// Windows) and which others Settings lists; pure, std only.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod transcription_choice;
+// When the default model downloads by itself (macOS only; Windows uses its
+// install and remove rules); pure, std only.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod model_auto_download;
+// Parakeet on the Neural Engine (FluidAudio), the recommended model: a dylib
+// opened at runtime on macOS 14+ when the build includes it.
+#[cfg(target_os = "macos")]
+mod parakeet_ane;
+// The folders Remove model may delete inside FluidAudio's shared models
+// folder; pure, std only.
+#[cfg(target_os = "macos")]
+mod fluidaudio_paths;
 // Settings → Transcription → Dictionary: words local transcripts spell right.
 mod transcription_dictionary;
+// Local transcript cleanup: model noise always, filler words when turned on.
+mod transcript_cleanup;
+// Talk to your agent: pause music while a take runs (opt in, macOS).
+mod media_pause;
 
 // Agent bridge — local AI agents (Claude Code via @clipy/cli) trigger real
 // recordings through a Unix-socket control surface. See agent_bridge.rs for
@@ -115,6 +145,16 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_store::StoreExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+/// Describe a missing native operation in the error returned to the webview.
+fn unsupported_on_this_platform(operation: &str) -> String {
+    let platform = if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        std::env::consts::OS
+    };
+    format!("{operation} is not supported on {platform} yet.")
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -244,7 +284,7 @@ pub fn run() {
             camera_effects::get_camera_effects,
             camera_effects::set_camera_effects,
             camera_effects::import_camera_background,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             camera_effects::read_camera_background,
             recorder_actions::get_recorder_shortcuts,
             recorder_actions::set_recorder_shortcut,
@@ -265,12 +305,41 @@ pub fn run() {
             talk::set_talk_settings,
             talk::capture_talk_key,
             talk::cancel_talk_key_capture,
+            dictation::dictation_pill_state,
+            dictation_history::get_dictation_history,
+            dictation_history::copy_dictation,
+            dictation_history::delete_dictation,
+            dictation_history::clear_dictation_history,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            paste_fallback::get_paste_fallback,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            paste_fallback::copy_paste_fallback,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            paste_fallback::close_paste_fallback,
+            #[cfg(target_os = "macos")]
+            learned_toast::get_learned_toast,
+            #[cfg(target_os = "macos")]
+            learned_toast::undo_learned_words,
+            #[cfg(target_os = "macos")]
+            learned_toast::close_learned_toast,
             transcription_models::get_transcription_settings,
             transcription_models::set_transcription_engine,
             transcription_models::download_transcription_model,
             transcription_models::cancel_transcription_model_download,
+            transcription_models::remove_transcription_model,
+            transcription_models::delete_transcription_model,
+            transcription_models::get_model_auto_download,
+            transcription_models::start_model_auto_download,
+            transcription_models::decline_model_auto_download,
+            transcription_models::dismiss_model_auto_download_notice,
             transcription_dictionary::get_transcription_dictionary,
             transcription_dictionary::set_transcription_dictionary,
+            transcription_dictionary::set_transcription_screen_names,
+            transcription_dictionary::set_transcription_dictionary_learning,
+            transcription_dictionary::accept_transcription_suggestion,
+            transcription_dictionary::dismiss_transcription_suggestion,
+            transcript_cleanup::get_transcript_cleanup,
+            transcript_cleanup::set_transcript_cleanup,
             clipboard_history::get_clipboard_key_clash,
             clipboard_history::set_clipboard_history_enabled,
             notes_window::hide_notes_window,
@@ -287,6 +356,7 @@ pub fn run() {
             whats_new::mark_feature_tried,
             whats_new::show_whats_new_window,
             whats_new::show_recorder_from_whats_new,
+            settings_window::show_settings_window,
             screenshot::capture_screenshot,
             screenshot::reveal_screenshot,
             screenshot::screenshot_editor_pending,
@@ -320,11 +390,14 @@ pub fn run() {
             local::list_local_recordings,
             local::retry_local_recording,
             local::open_local_recording,
+            local::open_local_recordings_folder,
             local::viewer::read_local_recording,
             local::viewer::show_local_viewer,
             local::viewer::reveal_local_recording_file,
             local::delete_local_recording,
             local::set_local_recording_kept,
+            local::rename_local_recording,
+            local::set_local_retention_days,
             local::settings::get_local_settings,
             local::settings::save_local_settings,
             local::settings::local_model_status,
@@ -429,6 +502,9 @@ pub fn run() {
                 tracing::warn!("could not read the saved share scope: {error}");
             }
             agent_bridge::spawn(app.handle().clone());
+            // The default transcription model downloads by itself once,
+            // in the background. Official app on macOS and Windows.
+            transcription_models::spawn_auto_download(app.handle().clone());
 
             // Before the tray: its first menu is built in the saved language.
             i18n::load_persisted(app.handle());
@@ -489,10 +565,12 @@ pub fn run() {
             }
 
             clipboard_history::init(app.handle());
+            dictation_history::init(app.handle());
             whats_new::init(app.handle());
             pointer::init(app.handle());
             talk::init(app.handle());
             transcription_dictionary::init(app.handle());
+            transcript_cleanup::init(app.handle());
             recorder_actions::init(app.handle(), &saved_hotkey);
 
             // Register clipy:// with the OS at runtime.

@@ -176,9 +176,10 @@ pub fn import_camera_background(app: AppHandle, bytes: Vec<u8>) -> Result<(), St
 
 /// Windows composites effects in the webcam webview, so it reads the stored
 /// upload back instead of using the decoded pixels.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[tauri::command]
 pub fn read_camera_background(app: AppHandle) -> Result<tauri::ipc::Response, String> {
+    crate::capture::ensure_supported()?;
     let path = app
         .path()
         .app_data_dir()
@@ -306,7 +307,9 @@ pub fn get_camera_effects() -> EffectsResult {
 pub fn set_camera_effects(app: AppHandle, effects: CameraEffects) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if effects.background != Background::Original {
-        return Err("Background effects are available on macOS and Windows.".into());
+        return Err(crate::unsupported_on_this_platform(
+            "Background replacement",
+        ));
     }
     if effects.background == Background::Remove {
         background_pixels(effects.canvas)?;

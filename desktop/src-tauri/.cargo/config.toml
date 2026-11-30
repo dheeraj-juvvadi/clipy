@@ -20,3 +20,10 @@
 FFMPEG_DIR = { value = "target/native-deps", relative = true }
 PKG_CONFIG_PATH = { value = "/opt/homebrew/opt/ffmpeg@7/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig" }
 BINDGEN_EXTRA_CLANG_ARGS = { value = "-I/opt/homebrew/opt/ffmpeg@7/include" }
+# whisper.cpp (crates/clipy-local-stt, feature `whisper`) is built by CMake,
+# and whisper-rs-sys passes every GGML_* variable through. ggml defaults to
+# `-mcpu=native`, which on the M4 release runner would emit M4-only
+# instructions (SME) and crash on M1 to M3 Macs. Build for the M1's feature
+# set instead; the Intel cross build ignores the ARM setting.
+GGML_NATIVE = { value = "OFF" }
+GGML_CPU_ARM_ARCH = { value = "armv8.4-a+fp16+dotprod" }

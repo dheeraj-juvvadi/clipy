@@ -143,6 +143,72 @@ describe.skipIf(!enabled)("Linux capture on a virtual display", () => {
     }
   });
 
+  it("pauses and resumes: the pause is cut from the video, times stay on the recorded clock, and no segment files are left behind", async () => {
+    const out = join(dir, "paused.mp4");
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const t0 = Date.now();
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await wait(1000);
+    await session.pause();
+    await session.pause(); // pausing again does nothing
+    await wait(2000); // this stretch must not reach the video
+    await session.resume();
+    await session.resume(); // resuming while recording does nothing
+    const driver = hasXtst() ? spawn("python3", ["-c", DRIVER], { env: display.env(), stdio: "ignore" }) : null;
+    await wait(1000);
+    const result = await session.stop();
+    driver?.kill();
+    const wallSec = (Date.now() - t0) / 1000;
+
+    expect(result.path).toBe(out);
+    expect(decodes(out)).toBe(true);
+    const info = ffprobe(out);
+    expect(info.codec).toBe("h264");
+    expect([info.width, info.height]).toEqual([1280, 720]);
+    // Two ~1 s segments give over 1.5 s of video, and the 2 s pause is gone, so
+    // the video is well under the wall-clock time.
+    expect(info.duration).toBeGreaterThan(1.5);
+    expect(info.duration).toBeLessThan(wallSec - 1.0);
+    expect(Math.abs(result.durationMs - info.duration * 1000)).toBeLessThan(400);
+    expect(result.warnings).toEqual([]);
+
+    expect(result.interactions[0]).toMatchObject({ kind: "move", time_ms: 0 });
+    let previous = -1;
+    for (const e of result.interactions) {
+      expect(e.time_ms).toBeGreaterThanOrEqual(0);
+      expect(e.time_ms).toBeLessThanOrEqual(result.durationMs);
+      expect(e.time_ms).toBeGreaterThanOrEqual(previous); // monotonic on the recorded clock
+      previous = e.time_ms;
+    }
+
+    // The scratch directory and its segment files are cleaned up.
+    expect(readdirSync(dir).filter((f) => f.startsWith(".clipy-seg-"))).toEqual([]);
+  }, 30000);
+
+  it("stops while paused, keeps the output, and then rejects pause()/resume()", async () => {
+    const out = join(dir, "stop-paused.mp4");
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await new Promise((r) => setTimeout(r, 1200));
+    await session.pause();
+    const result = await session.stop();
+    expect(result.path).toBe(out);
+    expect(decodes(out)).toBe(true);
+    expect(result.durationMs).toBeGreaterThan(600);
+    expect(readdirSync(dir).filter((f) => f.startsWith(".clipy-seg-"))).toEqual([]);
+    await expect(session.pause()).rejects.toThrow(/already stopped/);
+    await expect(session.resume()).rejects.toThrow(/already stopped/);
+  }, 30000);
+
+  it("aborts while paused without leaving a file or segments", async () => {
+    const out = join(dir, "abort-paused.mp4");
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await new Promise((r) => setTimeout(r, 800));
+    await session.pause();
+    await session.abort();
+    expect(existsSync(out)).toBe(false);
+    expect(readdirSync(dir).filter((f) => f.startsWith(".clipy-seg-"))).toEqual([]);
+  }, 30000);
+
   it("stops by itself at maxSeconds", async () => {
     const out = join(dir, "limited.mp4");
     const session = await startCapture({ outPath: out, xDisplay: display.display, maxSeconds: 2 });
@@ -151,6 +217,18 @@ describe.skipIf(!enabled)("Linux capture on a virtual display", () => {
     expect(result.warnings).toEqual([]);
     expect(result.durationMs).toBeGreaterThan(1500);
     expect(result.durationMs).toBeLessThan(2600);
+    expect(decodes(out)).toBe(true);
+  });
+
+  it("keeps a recording that reaches maxSeconds during startup", async () => {
+    const out = join(dir, "short-limited.mp4");
+    const session = await startCapture({ outPath: out, xDisplay: display.display, maxSeconds: 0.25 });
+    await session.ended;
+    const result = await session.stop();
+
+    expect(result.durationMs).toBeGreaterThan(0);
+    expect(result.durationMs).toBeLessThan(350);
+    expect(result.warnings).toEqual([]);
     expect(decodes(out)).toBe(true);
   });
 

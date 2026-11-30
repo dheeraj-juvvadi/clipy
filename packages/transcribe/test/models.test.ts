@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { audioInput, fakeServer, hasCommand, tempDir, type FakeServer } from "./helpers.js";
@@ -15,6 +15,7 @@ import {
   formatBytes,
   LOCAL_MODELS,
   modelStatus,
+  ModelWriteError,
   type LocalModel,
 } from "../src/models.js";
 import { ModelNotInstalledError, transcribeLocal } from "../src/local.js";
@@ -212,6 +213,16 @@ describe("downloadModel", () => {
     expect(server.requests.length).toBe(requests);
   });
 
+  it("repairs a marked install even when the damaged file has the expected size", async () => {
+    pointMultilingualAtServer();
+    const root = tempDir();
+    const dir = await downloadModel("multilingual", { modelDir: root });
+    const encoder = join(dir, "encoder.int8.onnx");
+    writeFileSync(encoder, "bad-bytes"); // Same length as "enc-bytes".
+    await downloadModel("multilingual", { modelDir: root });
+    expect(readFileSync(encoder, "utf8")).toBe("enc-bytes");
+  });
+
   it("installs nothing when a checksum fails and leaves no partial folder", async () => {
     pointMultilingualAtServer(true);
     const root = tempDir();
@@ -261,6 +272,14 @@ describe("downloadModel", () => {
     expect(readdirSync(dir).sort()).toEqual([".installed.json", "model.int8.onnx", "tokens.txt"]);
     expect(readFileSync(join(dir, "model.int8.onnx"), "utf8")).toBe("model-bytes");
     expect(modelStatus("english-fast", root).installed).toBe(true);
+
+    // The downloaded archive is gone. Verify the files that were installed from it.
+    const requests = server.requests.length;
+    await downloadModel("english-fast", { modelDir: root });
+    expect(server.requests.length).toBe(requests);
+    writeFileSync(join(dir, "tokens.txt"), "broken-bytes");
+    await downloadModel("english-fast", { modelDir: root });
+    expect(readFileSync(join(dir, "tokens.txt"), "utf8")).toBe("tokens-bytes");
   });
 
   it.runIf(hasCommand("bzip2"))("extracts a multi-chunk member by its long name and honours cancellation before unpacking", async () => {
@@ -303,6 +322,51 @@ describe("downloadModel", () => {
     }
     expect(readdirSync(dest)).toEqual(["model"]);
     expect(readFileSync(join(dest, "model"), "utf8")).toBe("previous");
+  });
+
+  it.runIf(hasCommand("bzip2"))("closes archive and temp file descriptors when extraction is cancelled", async () => {
+    const src = tempDir();
+    const dest = tempDir();
+    const archive = join(src, "model.tar.bz2");
+    const data = Buffer.alloc(8 * 1024 * 1024, 3);
+    writeFileSync(join(src, "model"), data);
+    execFileSync("tar", ["-cjf", archive, "-C", src, "model"]);
+    const realArchive = realpathSync(archive);
+    const realDest = realpathSync(dest);
+
+    for (let i = 0; i < 3; i++) {
+      const controller = new AbortController();
+      const watcher = watch(dest, (_event, name) => {
+        if (name?.endsWith(".tmp")) controller.abort();
+      });
+      try {
+        await expect(extractArchiveMembers(archive, [{ name: "model", path: "model", sha256: sha(data) }], dest, "English", controller.signal))
+          .rejects.toMatchObject({ name: "AbortError" });
+      } finally {
+        watcher.close();
+      }
+      expect(readdirSync(dest)).toEqual([]);
+    }
+
+    if (process.platform === "linux") {
+      const openPaths = readdirSync("/proc/self/fd").flatMap((fd) => {
+        try {
+          return [readlinkSync(`/proc/self/fd/${fd}`)];
+        } catch {
+          return [];
+        }
+      });
+      expect(openPaths.some((p) => p === realArchive || p.startsWith(realDest))).toBe(false);
+    } else if (process.platform === "darwin" && hasCommand("lsof", ["-v"])) {
+      const out = execFileSync("lsof", ["-p", String(process.pid), "-Fn"], { encoding: "utf8" });
+      const openPaths = out
+        .split("\n")
+        .filter((line) => line.startsWith("n"))
+        .map((line) => line.slice(1));
+      expect(openPaths.some((p) => p === realArchive || p.startsWith(realDest))).toBe(false);
+    }
+
+    unlinkSync(archive);
   });
 
   it("refuses a file larger than its pinned size and leaves no partial folder", async () => {
@@ -359,6 +423,65 @@ describe("downloadModel", () => {
     const root = tempDir();
     await expect(downloadModel("multilingual", { modelDir: root, signal: ac.signal })).rejects.toMatchObject({ name: "AbortError" });
     expect(readdirSync(root)).toEqual([]);
+  });
+
+  it("keeps an existing resumable staging folder when already aborted", async () => {
+    pointMultilingualAtServer();
+    const root = tempDir();
+    const partial = join(root, ".multilingual.partial-4194305-abcd1234");
+    mkdirSync(partial);
+    writeFileSync(join(partial, "encoder.int8.onnx"), "partial");
+    await expect(downloadModel("multilingual", { modelDir: root, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: "AbortError" });
+    expect(readdirSync(root)).toEqual([".multilingual.partial-4194305-abcd1234"]);
+    expect(readFileSync(join(partial, "encoder.int8.onnx"), "utf8")).toBe("partial");
+  });
+});
+
+describe("downloadModel when the model folder cannot be used", () => {
+  // Windows answers ENOENT for a path under a file, and chmod does not deny writes there.
+  it.skipIf(process.platform === "win32")("reports a path that is not a folder as a write error", async () => {
+    const parent = tempDir();
+    const file = join(parent, "not-a-folder");
+    writeFileSync(file, "");
+    const modelDir = join(file, "models");
+    const attempt = downloadModel("multilingual", { modelDir });
+    const err = (await attempt.catch((e: unknown) => e)) as NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException };
+    expect(err).toBeInstanceOf(ModelWriteError);
+    expect(err.code).toBe("ENOTDIR");
+    // The original syscall error is kept for anyone logging the cause.
+    expect(err.cause?.code).toBe("ENOTDIR");
+    expect(err.message).toBe(
+      `Could not save ${LOCAL_MODELS.multilingual.label} to ${modelDir}: the folder cannot be written to (ENOTDIR). Nothing was installed.`,
+    );
+    // Nothing was attempted over the network, and no half-made folder is left behind.
+    expect(server.requests).toEqual([]);
+    expect(existsSync(modelDir)).toBe(false);
+  });
+
+  it("reports a model folder path that is already a file as a write error", async () => {
+    const modelDir = join(tempDir(), "models");
+    writeFileSync(modelDir, "");
+    const attempt = downloadModel("multilingual", { modelDir });
+    await expect(attempt).rejects.toBeInstanceOf(ModelWriteError);
+    await expect(attempt).rejects.toThrow(
+      `Could not save ${LOCAL_MODELS.multilingual.label} to ${modelDir}: the folder cannot be written to (EEXIST). Nothing was installed.`,
+    );
+    expect(server.requests).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("reports a folder it cannot create inside as a write error", async () => {
+    const modelDir = tempDir();
+    chmodSync(modelDir, 0o500);
+    try {
+      const attempt = downloadModel("multilingual", { modelDir });
+      await expect(attempt).rejects.toBeInstanceOf(ModelWriteError);
+      await expect(attempt).rejects.toThrow(
+        `Could not save ${LOCAL_MODELS.multilingual.label} to ${modelDir}: the folder cannot be written to (EACCES). Nothing was installed.`,
+      );
+      expect(server.requests).toEqual([]);
+    } finally {
+      chmodSync(modelDir, 0o700);
+    }
   });
 });
 
@@ -571,3 +694,13 @@ describe("transcribeLocal with a broken model", () => {
   });
 });
 
+
+describe("unknown local model", () => {
+  it("lists the models you can pick when the name is wrong", () => {
+    expect(() => modelStatus("nope" as never)).toThrow(/Unknown local model "nope"\. Available models: english-fast, multilingual/);
+  });
+
+  it("gives the same hint when downloading", async () => {
+    await expect(downloadModel("nope" as never)).rejects.toThrow(/Available models: english-fast, multilingual/);
+  });
+});

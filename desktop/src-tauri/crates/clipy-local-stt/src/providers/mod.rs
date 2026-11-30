@@ -8,10 +8,10 @@ use crate::audio::{
     SILENCE_NOISE_DB,
 };
 use crate::chunking::{
-    merge_pieces, plan_chunks, speech_sec_in, trim_to_speech, ChunkPlanOptions, PieceResult,
-    RelativeSegment, SilenceSpan,
+    merge_pieces, plan_chunks, speech_sec_in, trim_to_speech, ChunkPlan, ChunkPlanOptions,
+    PieceResult, RelativeSegment, SilenceSpan,
 };
-use crate::error::Result;
+use crate::error::{ProviderError, Result, SttError};
 use crate::local::transcribe_local;
 use crate::models::LocalModelId;
 use crate::{CancelToken, Gap, Segment, Transcript};
@@ -217,15 +217,45 @@ pub(crate) fn max_sec_for_bytes(max_bytes: u64) -> f64 {
     ((max_bytes - 44) / (SAMPLE_RATE as u64 * 2)) as f64
 }
 
+/// The part of the timeline a piece owns, as a gap.
+fn piece_gap(p: &ChunkPlan, reason: String) -> Gap {
+    let start = p.keep_start_sec.max(p.extract_start_sec);
+    let end = p.keep_end_sec.min(p.extract_start_sec + p.extract_dur_sec);
+    Gap {
+        start_ms: (start * 1000.0).round() as u64,
+        end_ms: (end * 1000.0).round() as u64,
+        reason,
+    }
+}
+
+/// Whether a failed piece ends the whole run: a status that means a setting
+/// is wrong (key, access, URL or model) or the pieces are too large. A 400
+/// does only while no piece has succeeded: Gemini can answer 400 to a bad API
+/// key, but once the same settings have worked it is about that one piece.
+fn ends_run(err: &ProviderError, succeeded: usize) -> bool {
+    match err.status {
+        Some(401 | 403 | 404 | 413) => true,
+        Some(400) => succeeded == 0,
+        _ => false,
+    }
+}
+
 /// Send the audio to a provider in pieces small enough for its limit, cut in
 /// silences, one at a time, and merge the results. Pieces with no speech are
 /// skipped (no request, no gap).
+///
+/// A piece the provider fails is a gap with the error's message as its
+/// reason, and the rest are still sent, as `runInPieces` does in
+/// `packages/transcribe/src/providers/common.ts`. The run fails instead when
+/// cancelled, on an error that ends the run (see `ends_run`), on any error
+/// that is not a `ProviderError`, and, with the first error, when every piece
+/// that was sent failed.
 pub(crate) fn run_in_pieces(
     input: &AudioInput,
     target_sec: f64,
     max_sec: f64,
     mut run: impl FnMut(Vec<u8>, f64) -> Result<PieceOutput>,
-) -> Result<(Vec<Segment>, Option<String>)> {
+) -> Result<(Vec<Segment>, Option<String>, Vec<Gap>)> {
     let total = input.duration_sec();
     let silences: &[SilenceSpan] = if total > max_sec {
         input.silences()
@@ -240,7 +270,9 @@ pub(crate) fn run_in_pieces(
     };
     let plan = plan_chunks(silences, total, &opts);
     let mut pieces = Vec::new();
+    let mut gaps = Vec::new();
     let mut language = None;
+    let mut first_failure: Option<ProviderError> = None;
     for p in &plan {
         input.cancel.check()?;
         if plan.len() > 1
@@ -256,16 +288,36 @@ pub(crate) fn run_in_pieces(
             slice_secs(input.pcm, p.extract_start_sec, p.extract_dur_sec),
             SAMPLE_RATE,
         );
-        let out = run(wav, p.extract_dur_sec)?;
-        if language.is_none() {
-            language = out.language;
+        match run(wav, p.extract_dur_sec) {
+            Ok(out) => {
+                if language.is_none() {
+                    language = out.language;
+                }
+                pieces.push(PieceResult {
+                    plan: *p,
+                    segments: out.segments,
+                });
+            }
+            Err(err) => {
+                // Cancellation wins over whatever the request failed with.
+                input.cancel.check()?;
+                // `pieces` holds only the successes so far.
+                let failure = match err {
+                    SttError::Provider(e) if !ends_run(&e, pieces.len()) => e,
+                    other => return Err(other),
+                };
+                // A ProviderError message never holds a key or a response body.
+                gaps.push(piece_gap(p, failure.to_string()));
+                first_failure.get_or_insert(failure);
+            }
         }
-        pieces.push(PieceResult {
-            plan: *p,
-            segments: out.segments,
-        });
     }
-    Ok((merge_pieces(&pieces), language))
+    if pieces.is_empty() {
+        if let Some(failure) = first_failure {
+            return Err(failure.into());
+        }
+    }
+    Ok((merge_pieces(&pieces), language, gaps))
 }
 
 /// A provider that only returned plain text: one segment over the speech in the piece.

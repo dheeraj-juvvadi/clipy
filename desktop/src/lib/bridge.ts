@@ -629,6 +629,7 @@ export interface LocalRecordingProgressDto {
    * Optional so an absent value reads as "not copied" rather than claiming
    * a paste that is not there. */
   arec_copied?: boolean;
+  title?: string | null;
 }
 
 export function onLocalRecordingProgress(
@@ -639,8 +640,21 @@ export function onLocalRecordingProgress(
   );
 }
 
-export function listLocalRecordings(): Promise<LocalRecordingProgressDto[]> {
-  return invoke<LocalRecordingProgressDto[]>("list_local_recordings");
+/** `retention_days` is how long unkept recordings stay; 0 means they never
+ * expire. */
+export interface LocalRecordingListingDto {
+  retention_days: number;
+  recordings: LocalRecordingProgressDto[];
+}
+
+export function listLocalRecordings(): Promise<LocalRecordingListingDto> {
+  return invoke<LocalRecordingListingDto>("list_local_recordings");
+}
+
+/** Saves the retention period (7, 14 or 30 days, or 0 for never). A shorter
+ * period moves older unkept recordings to the Trash at the next listing. */
+export function setLocalRetentionDays(days: number): Promise<void> {
+  return invoke<void>("set_local_retention_days", { days });
 }
 
 export function onWebcamStart(handler: (deviceId: string | null) => void): Promise<UnlistenFn> {
@@ -1434,6 +1448,7 @@ export type TalkKey =
   | "option"
   | "right_option"
   | "control"
+  | "right_control"
   | "fn"
   | "right_shift"
   | `f${number}`;
@@ -1443,12 +1458,20 @@ export type TalkKind = "show" | "dictate";
 export type FnUsage = "nothing" | "input_source" | "emoji" | "dictation";
 
 export interface TalkSettingsDto {
-  /** False where talk is not built yet (everything but macOS). */
+  /** False where talk is not built yet (everything but macOS and Windows). */
   supported: boolean;
+  /** Show (words and a recording) is built here: macOS only for now. */
+  showSupported: boolean;
+  /** Pausing media during a take is built here: macOS only for now. */
+  pauseMediaSupported: boolean;
+  /** Which keys Settings offers and how it names them. */
+  platform: "mac" | "windows";
   /** The show key: words and recording. */
   key: TalkKey;
   /** The dictate key: words only. */
   dictateKey: TalkKey;
+  /** Pause Apple Music, Spotify or the TV app while a take runs. Off by default. */
+  pauseMedia: boolean;
   fnUsage: FnUsage | null;
 }
 
@@ -1456,8 +1479,12 @@ export function getTalkSettings(): Promise<TalkSettingsDto> {
   return invoke<TalkSettingsDto>("get_talk_settings");
 }
 
-export function setTalkSettings(change: { key?: TalkKey; dictateKey?: TalkKey }): Promise<void> {
-  return invoke<void>("set_talk_settings", { key: change.key ?? null, dictateKey: change.dictateKey ?? null });
+export function setTalkSettings(change: { key?: TalkKey; dictateKey?: TalkKey; pauseMedia?: boolean }): Promise<void> {
+  return invoke<void>("set_talk_settings", {
+    key: change.key ?? null,
+    dictateKey: change.dictateKey ?? null,
+    pauseMedia: change.pauseMedia ?? null,
+  });
 }
 
 /** Waits for one key pressed on its own and saves it for that kind of take. `null`: cancelled. */
@@ -1469,6 +1496,106 @@ export function cancelTalkKeyCapture(): Promise<void> {
   return invoke<void>("cancel_talk_key_capture");
 }
 
+// ─── Dictation history and the paste pop-up (Mac) ───────────────────────────
+
+/** One talk take's text, kept on this Mac only (Transcribe tab). */
+export interface DictationDto {
+  id: number;
+  /** Exactly what was pasted; for Show, the words and the recording line. */
+  text: string;
+  kind: TalkKind;
+  /** Unix milliseconds. */
+  at: number;
+}
+
+/** Newest first. */
+export function getDictationHistory(): Promise<DictationDto[]> {
+  return invoke<DictationDto[]>("get_dictation_history");
+}
+
+export function copyDictation(id: number): Promise<void> {
+  return invoke<void>("copy_dictation", { id });
+}
+
+export function deleteDictation(id: number): Promise<void> {
+  return invoke<void>("delete_dictation", { id });
+}
+
+export function clearDictationHistory(): Promise<void> {
+  return invoke<void>("clear_dictation_history");
+}
+
+export function onDictationHistoryChanged(handler: () => void): Promise<UnlistenFn> {
+  return listenIfAvailable<null>("dictation-history-changed", () => handler());
+}
+
+/** Why the pop-up thinks a paste may not have landed. */
+export type PasteFallbackReason =
+  | "clipboardFailed"
+  | "noAccessibility"
+  | "notPasted"
+  | "intoClipy"
+  | "appChanged"
+  | "noTextField";
+
+export interface PasteFallbackDto {
+  text: string;
+  reason: PasteFallbackReason;
+  kind: TalkKind;
+}
+
+/** What the pop-up shows; null once it has closed. */
+export function getPasteFallback(): Promise<PasteFallbackDto | null> {
+  return invoke<PasteFallbackDto | null>("get_paste_fallback");
+}
+
+/** Copies the text again and closes the pop-up. */
+export function copyPasteFallback(): Promise<void> {
+  return invoke<void>("copy_paste_fallback");
+}
+
+export function closePasteFallback(): Promise<void> {
+  return invoke<void>("close_paste_fallback");
+}
+
+export function onPasteFallbackShow(handler: (fallback: PasteFallbackDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<PasteFallbackDto>("paste-fallback-show", (event) => handler(event.payload));
+}
+
+// ─── "Added to your dictionary" pop-up (learned_toast.rs) ─────────────────
+
+export interface LearnedWordDto {
+  word: string;
+  /** The misheard spelling it replaces; null for a capital-letter fix. */
+  soundsLike: string | null;
+}
+
+export interface LearnedToastDto {
+  /** Ties Undo to this showing. */
+  id: number;
+  /** Up to three words, newest paste only. */
+  words: LearnedWordDto[];
+  /** How many more were added beyond `words`. */
+  more: number;
+}
+
+export function getLearnedToast(): Promise<LearnedToastDto | null> {
+  return invoke<LearnedToastDto | null>("get_learned_toast");
+}
+
+/** Undo: removes the words this pop-up announced, then Rust closes it. */
+export function undoLearnedWords(id: number): Promise<void> {
+  return invoke<void>("undo_learned_words", { id });
+}
+
+export function closeLearnedToast(): Promise<void> {
+  return invoke<void>("close_learned_toast");
+}
+
+export function onLearnedToastShow(handler: (toast: LearnedToastDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<LearnedToastDto>("dictionary-toast-show", (event) => handler(event.payload));
+}
+
 
 // ─── Transcription engine (Mac) ─────────────────────────────────────────────
 
@@ -1478,15 +1605,41 @@ export type TranscriptionEngine = string;
 export interface TranscriptionModelDto {
   id: string;
   label: string;
+  /** The whole download (Parakeet English: the model plus its dictionary helper). */
   sizeBytes: number;
   installed: boolean;
   downloading: boolean;
+  /**
+   * Marked Recommended: the default model for this Mac (by hardware), or on
+   * Windows the model for the PC's language.
+   */
+  recommended: boolean;
+  /** Hears the dictionary while it transcribes (vocabulary boosting or hotwords). */
+  hearsDictionary: boolean;
+  /** Installed, but the dictionary helper is missing: its size, offered as a second download. */
+  extraBytes?: number;
+  /** What it transcribes, for its one-line description. Absent from older builds. */
+  scope?: "english" | "languages25" | "languages99";
+  /** Space its files take on this Mac, when installed. */
+  diskBytes?: number;
+  /** Installed and this build can delete it (Remove model). */
+  removable?: boolean;
 }
 
 export interface TranscriptionSettingsDto {
-  /** False where only the built-in engine exists (everything but macOS). */
+  /** False where only the built-in engine exists (everything but macOS and Windows). */
   supported: boolean;
+  /**
+   * `apple` (the built-in engine: Apple Speech on macOS, Clipy's transcript
+   * on Windows), or the downloaded model transcripts are written with now.
+   */
   engine: TranscriptionEngine;
+  /**
+   * The default model (marked Recommended), then the other models this Mac
+   * can run, then the model in use when it is none of those (an earlier
+   * choice, still listed so it can be switched away from). Windows lists
+   * only its recommended model and the model in use.
+   */
   models: TranscriptionModelDto[];
 }
 
@@ -1518,6 +1671,27 @@ export interface TranscriptionDictionaryDto {
   maxEntries: number;
   /** How many words Apple Speech is given; the rest still get the spelling fix. */
   appleLimit: number;
+  /** Words and spellings that start or end with punctuation: saved, but they never fix a transcript. */
+  unusable: string[];
+  /** Names from your screen: new local takes add names read from the frontmost window. */
+  screenNames: boolean;
+  /** "Learn from my edits" is on (on unless turned off; off in Clipy Local). */
+  learnFromEdits: boolean;
+  /** Waiting suggestions, newest first; empty while learning is off. */
+  suggestions: DictionarySuggestionDto[];
+}
+
+/**
+ * A word learned from a correction after a Talk paste: add `word`, with
+ * `soundsLike` as the spelling it replaces when there is one. Only
+ * suggestions saved before words were added at once still wait here for Add
+ * or Dismiss.
+ */
+export interface DictionarySuggestionDto {
+  word: string;
+  soundsLike: string | null;
+  /** How many takes produced it. */
+  seen: number;
 }
 
 export function getTranscriptionDictionary(): Promise<TranscriptionDictionaryDto> {
@@ -1529,12 +1703,133 @@ export function setTranscriptionDictionary(entries: DictionaryEntryDto[]): Promi
   return invoke<TranscriptionDictionaryDto>("set_transcription_dictionary", { entries });
 }
 
+/** Turns names from your screen on or off for new local takes. */
+export function setTranscriptionScreenNames(enabled: boolean): Promise<TranscriptionDictionaryDto> {
+  return invoke<TranscriptionDictionaryDto>("set_transcription_screen_names", { enabled });
+}
+
+/** Turns "Learn from my edits" on or off. Off forgets every suggestion. */
+export function setTranscriptionDictionaryLearning(enabled: boolean): Promise<TranscriptionDictionaryDto> {
+  return invoke<TranscriptionDictionaryDto>("set_transcription_dictionary_learning", { enabled });
+}
+
+/** Add: puts a suggestion in the dictionary through the usual validation. */
+export function acceptTranscriptionSuggestion(
+  suggestion: DictionarySuggestionDto,
+): Promise<TranscriptionDictionaryDto> {
+  return invoke<TranscriptionDictionaryDto>("accept_transcription_suggestion", {
+    word: suggestion.word,
+    soundsLike: suggestion.soundsLike,
+  });
+}
+
+/** Dismiss: drops a suggestion and never offers that pair again. */
+export function dismissTranscriptionSuggestion(
+  suggestion: DictionarySuggestionDto,
+): Promise<TranscriptionDictionaryDto> {
+  return invoke<TranscriptionDictionaryDto>("dismiss_transcription_suggestion", {
+    word: suggestion.word,
+    soundsLike: suggestion.soundsLike,
+  });
+}
+
+/** Fires when a Talk paste leaves new suggestions waiting. */
+export function onTranscriptionDictionaryChanged(handler: () => void): Promise<UnlistenFn> {
+  return listenIfAvailable<null>("transcription-dictionary-changed", () => handler());
+}
+
+export interface TranscriptCleanupDto {
+  /** False where Settings has no Transcription section (everything but macOS). */
+  supported: boolean;
+  /** Remove "um", "uh" and similar from local transcripts. Off by default. */
+  removeFillers: boolean;
+}
+
+export function getTranscriptCleanup(): Promise<TranscriptCleanupDto> {
+  return invoke<TranscriptCleanupDto>("get_transcript_cleanup");
+}
+
+export function setTranscriptCleanup(removeFillers: boolean): Promise<TranscriptCleanupDto> {
+  return invoke<TranscriptCleanupDto>("set_transcript_cleanup", { removeFillers });
+}
+
 export function downloadTranscriptionModel(model: string): Promise<void> {
   return invoke<void>("download_transcription_model", { model });
 }
 
 export function cancelTranscriptionModelDownload(model: string): Promise<void> {
   return invoke<void>("cancel_transcription_model_download", { model });
+}
+
+/** Remove model: deletes its files; back to Apple when it was the engine. */
+export function removeTranscriptionModel(model: string): Promise<TranscriptionSettingsDto> {
+  return invoke<TranscriptionSettingsDto>("remove_transcription_model", { model });
+}
+
+/**
+ * The default model's automatic download: it downloads by
+ * itself in the background, with a notice that can cancel it, and becomes the
+ * engine when it finishes.
+ */
+export interface ModelAutoDownloadDto {
+  /** False on Windows and in Clipy Local. */
+  supported: boolean;
+  /** The default model; absent when only Apple Speech runs here. */
+  model?: { id: string; label: string; sizeBytes: number };
+  /**
+   * `downloading`: the automatic download runs. `waiting`: see `reason`.
+   * `finished`: it finished and became the engine, and the one-time notice
+   * is still to show. `idle`: none of those.
+   */
+  state: "idle" | "waiting" | "downloading" | "finished";
+  reason?: "busy" | "network" | "disk" | "retry";
+  /** An automatic download started during this launch. */
+  started: boolean;
+  /** It failed too often and no longer starts by itself. */
+  gaveUp: boolean;
+  /** Any download of the default model is running (also one from Settings). */
+  downloading: boolean;
+  fraction: number;
+  installed: boolean;
+  /** Cancelled, turned down or removed: it never starts by itself again. */
+  declined: boolean;
+  /** An engine the user picked themselves before (Apple included): it does not start by itself. */
+  engineChosen: boolean;
+  /** `apple` or the model transcripts are written with now. */
+  engine: string;
+  /** The progress notice was hidden for this launch. */
+  hidden: boolean;
+}
+
+export function getModelAutoDownload(): Promise<ModelAutoDownloadDto> {
+  return invoke<ModelAutoDownloadDto>("get_model_auto_download");
+}
+
+/** Setup's Transcription step: start it now, under the same guards. */
+export function startModelAutoDownload(): Promise<ModelAutoDownloadDto> {
+  return invoke<ModelAutoDownloadDto>("start_model_auto_download");
+}
+
+/** Cancel, remembered for good; `useApple` also makes Apple the engine. */
+export function declineModelAutoDownload(useApple: boolean): Promise<ModelAutoDownloadDto> {
+  return invoke<ModelAutoDownloadDto>("decline_model_auto_download", { useApple });
+}
+
+/** ✕ on the recorder's notice. */
+export function dismissModelAutoDownloadNotice(): Promise<ModelAutoDownloadDto> {
+  return invoke<ModelAutoDownloadDto>("dismiss_model_auto_download_notice");
+}
+
+export function onModelAutoDownload(handler: (status: ModelAutoDownloadDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<ModelAutoDownloadDto>("transcription-model-auto", (event) => handler(event.payload));
+}
+
+/**
+ * Windows Settings' Delete: deletes a downloaded model's files; the built-in
+ * engine takes over if it was in use. Same as Remove model on the Mac.
+ */
+export function deleteTranscriptionModel(model: string): Promise<TranscriptionSettingsDto> {
+  return invoke<TranscriptionSettingsDto>("delete_transcription_model", { model });
 }
 
 export function onTranscriptionModelProgress(
@@ -1834,7 +2129,9 @@ export interface LocalRecordingDto {
   recordedAtMs: number;
   stage: string;
   message: string;
+  title?: string | null;
   segments: LocalTranscriptSegmentDto[];
+  transcriptGaps: string[];
   frames: LocalFrameDto[];
   clickCount: number;
 }
@@ -1843,10 +2140,144 @@ export function readLocalRecording(id: string): Promise<LocalRecordingDto> {
   return invoke<LocalRecordingDto>("read_local_recording", { id });
 }
 
+export interface LocalRecordingRenamedDto {
+  id: string;
+  title: string | null;
+}
+
+export function renameLocalRecording(id: string, title: string): Promise<string | null> {
+  return invoke<string | null>("rename_local_recording", { id, title });
+}
+
+export function onLocalRecordingRenamed(
+  handler: (payload: LocalRecordingRenamedDto) => void,
+): Promise<UnlistenFn> {
+  return listenIfAvailable<LocalRecordingRenamedDto>("local-recording-renamed", (event) =>
+    handler(event.payload),
+  );
+}
+
 export function showLocalViewer(id: string): Promise<void> {
   return invoke<void>("show_local_viewer", { id });
 }
 
 export function revealLocalRecordingFile(path: string): Promise<void> {
   return invoke<void>("reveal_local_recording_file", { path });
+}
+
+/** The dictation pill (Dictate key): listening while the key is held,
+ *  working between the release and the paste, `null` when hidden. */
+export type DictationPillState = "listening" | "working";
+
+export function getDictationPillState(): Promise<DictationPillState | null> {
+  if (!hasTauriRuntime()) return Promise.resolve(null);
+  return invoke<DictationPillState | null>("dictation_pill_state");
+}
+
+export function onDictationPillState(
+  handler: (state: DictationPillState | null) => void,
+): Promise<UnlistenFn> {
+  return listenIfAvailable<DictationPillState | null>("dictation-pill-state", (event) =>
+    handler(event.payload ?? null),
+  );
+}
+
+/** Microphone level from 0 to 1, about 30 times a second while listening.
+ *  Levels only: the pill never receives audio or words. */
+export function onDictationPillLevel(handler: (level: number) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<number>("dictation-pill-level", (event) =>
+    handler(Number(event.payload) || 0),
+  );
+}
+
+// ─── Full Settings window ────────────────────────────────────────────────────
+//
+// The Settings window (`#settings`, `routes/SettingsWindow.tsx`) shows the
+// same `SettingsSheet` as the popover. The popover's Home keeps owning the
+// settings: it sends the window what the sheet shows, and the window sends
+// back each change as a call to one of the sheet's handlers, which Home runs
+// exactly as if the sheet in the popover had been used. Events, not shared
+// state, so neither side reimplements the other's settings logic.
+
+/** Opens the Settings window, or brings it forward on `tab`. Refused while a
+ *  recording is in progress, like every window that comes forward. */
+export function showSettingsWindow(tab?: string | null): Promise<void> {
+  return invoke<void>("show_settings_window", { tab: tab ?? null });
+}
+
+/** One handler call from the window: `name` is a sheet handler prop. */
+export interface SettingsWindowCallDto {
+  id: string;
+  name: string;
+  args: unknown[];
+}
+
+export interface SettingsWindowReplyDto {
+  id: string;
+  error: string | null;
+}
+
+/** What the window shows; `data` is null while Home has nothing to show. */
+export interface SettingsWindowStateDto {
+  data: Record<string, unknown> | null;
+}
+
+/** Sent through the event plugin directly, so test setups that mock only
+ *  `listen` keep working. */
+function emitEvent(event: string, payload: unknown): Promise<void> {
+  if (!hasTauriRuntime()) return Promise.resolve();
+  return invoke<void>("plugin:event|emit", { event, payload });
+}
+
+/** Home: the window opened (or asks again) and wants the current state. */
+export function onSettingsWindowHello(handler: () => void): Promise<UnlistenFn> {
+  return listenIfAvailable<null>("settings-window:hello", () => handler());
+}
+
+/** Home: the window used a control. */
+export function onSettingsWindowCall(handler: (call: SettingsWindowCallDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<SettingsWindowCallDto>("settings-window:call", (event) => handler(event.payload));
+}
+
+/** Home: what the window should show now. */
+export function publishSettingsWindowState(state: SettingsWindowStateDto): Promise<void> {
+  return emitEvent("settings-window:state", state);
+}
+
+/** Home: how a call from the window ended. */
+export function replySettingsWindowCall(reply: SettingsWindowReplyDto): Promise<void> {
+  return emitEvent("settings-window:reply", reply);
+}
+
+/** Window: ask Home for the current state. */
+export function helloSettingsHost(): Promise<void> {
+  return emitEvent("settings-window:hello", null);
+}
+
+/** Window: it is closing, so Home should save what it holds. */
+export function byeSettingsHost(): Promise<void> {
+  return emitEvent("settings-window:bye", null);
+}
+
+/** Home: the window is closing. */
+export function onSettingsWindowBye(handler: () => void): Promise<UnlistenFn> {
+  return listenIfAvailable<null>("settings-window:bye", () => handler());
+}
+
+/** Window: run one of the sheet's handlers in Home. */
+export function callSettingsHost(call: SettingsWindowCallDto): Promise<void> {
+  return emitEvent("settings-window:call", call);
+}
+
+export function onSettingsWindowState(handler: (state: SettingsWindowStateDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<SettingsWindowStateDto>("settings-window:state", (event) => handler(event.payload));
+}
+
+export function onSettingsWindowReply(handler: (reply: SettingsWindowReplyDto) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<SettingsWindowReplyDto>("settings-window:reply", (event) => handler(event.payload));
+}
+
+/** Window: Rust asks it to show a tab (the window was already open). */
+export function onSettingsWindowTab(handler: (tab: string) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<string>("settings-window:tab", (event) => handler(String(event.payload)));
 }

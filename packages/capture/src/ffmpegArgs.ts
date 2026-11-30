@@ -2,7 +2,7 @@
  * ffmpeg argument building, one backend per OS. Pure functions, so every
  * platform's command line is unit tested on any machine.
  */
-import type { Platform } from "./types.js";
+import type { Platform, CaptureOptions } from "./types.js";
 
 export type Backend = "x11grab" | "avfoundation" | "ddagrab" | "gdigrab";
 
@@ -36,12 +36,51 @@ export type AudioInput =
 export interface CapturePlan {
   video: VideoInput;
   audio?: AudioInput;
+  /** Second audio input (e.g. a PulseAudio `.monitor` source) mixed with `audio`. */
+  systemAudio?: AudioInput;
+  /** Gain multiplier applied to `audio` when mixing two inputs (default 1). */
+  micGain?: number;
+  /** Gain multiplier applied to `systemAudio` when mixing two inputs (default 1). */
+  systemGain?: number;
+  /** Whether `amix` supports `normalize=0` (ffmpeg >= 4.4, default true). */
+  amixNormalize?: boolean;
   fps: number;
   encoder: H264Encoder;
+  quality?: CaptureOptions["quality"];
   maxSeconds?: number;
   /** Draw the cursor in the captured video. Default: true. */
   cursor?: boolean;
   output: string;
+}
+
+/** Whether `ffmpeg -h filter=amix` advertises the `normalize` option (ffmpeg 4.4+). */
+export function supportsAmixNormalize(amixHelpText: string): boolean {
+  return /^\s*normalize\b/m.test(amixHelpText);
+}
+
+/**
+ * Filtergraph that mixes input 1 (`audio`) and input 2 (`systemAudio`).
+ *
+ * - `aresample=async=1:first_pts=0` absorbs clock drift between two independent PulseAudio inputs.
+ * - `aformat=sample_rates=48000:channel_layouts=stereo` ensures both branches match before mixing.
+ * - `amix` divides every input by N by default, halving the volume; `normalize=0` (ffmpeg >= 4.4)
+ *   keeps the original levels, and older builds fall back to plain `amix` followed by `volume=2`.
+ */
+/** A gain is a plain multiplier: above 0 (0 would be silence) and at most 10 (more only clips). */
+export function checkGain(name: string, gain: number | undefined): void {
+  if (gain === undefined) return;
+  if (!Number.isFinite(gain) || gain <= 0 || gain > 10) throw new Error(`${name} must be a number above 0 and at most 10 (got ${gain})`);
+}
+
+export function audioMixFilter(supportsNormalize: boolean, micGain = 1, systemGain = 1): string {
+  const branch = (index: number, label: string, gain: number) => {
+    const vol = gain !== 1 ? `,volume=${gain}` : "";
+    return `[${index}:a]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo${vol}[${label}]`;
+  };
+  const mix = supportsNormalize
+    ? "amix=inputs=2:duration=longest:normalize=0:dropout_transition=0"
+    : "amix=inputs=2:duration=longest:dropout_transition=0,volume=2";
+  return `${branch(1, "mic", micGain)};${branch(2, "sys", systemGain)};[mic][sys]${mix}[aout]`;
 }
 
 /** H.264 and yuv420p both need even dimensions. */
@@ -124,17 +163,21 @@ function audioInputArgs(a: AudioInput): string[] {
   }
 }
 
-function encoderArgs(encoder: H264Encoder, fps: number): string[] {
+function encoderArgs(encoder: H264Encoder, fps: number, quality: CaptureOptions["quality"] = "balanced"): string[] {
   // A keyframe every two seconds: each MP4 fragment starts on one, so a crash
   // loses at most the last couple of seconds.
   const gop = ["-g", String(Math.max(1, Math.round(fps * 2)))];
+
+  const crf = { small: "28", balanced: "23", high: "18" };
+  const bitrate = { small: "4M", balanced: "8M", high: "16M" };
+
   switch (encoder) {
     case "libx264":
-      return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", ...gop];
+      return ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf[quality], "-pix_fmt", "yuv420p", ...gop];
     case "h264_videotoolbox":
-      return ["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", ...gop];
+      return ["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", bitrate[quality], "-pix_fmt", "yuv420p", ...gop];
     case "h264_mf":
-      return ["-c:v", "h264_mf", "-b:v", "8M", "-pix_fmt", "yuv420p", ...gop];
+      return ["-c:v", "h264_mf", "-b:v", bitrate[quality], "-pix_fmt", "yuv420p", ...gop];
   }
 }
 
@@ -153,19 +196,33 @@ export function buildFfmpegArgs(plan: CapturePlan): string[] {
   const video = videoInputArgs(plan.video, plan.fps, plan.cursor);
   args.push(...video);
   let audioMap: string | null = null;
+  let filterComplex: string | null = null;
   if (plan.video.backend === "avfoundation") {
+    if (plan.systemAudio) throw new Error("systemAudio is not supported with the avfoundation video backend");
     const audio = plan.audio?.backend === "avfoundation" ? plan.audio.device : "none";
     args.push("-i", `${plan.video.device}:${audio}`);
     if (plan.audio?.backend === "avfoundation") audioMap = "0:a:0";
-  } else if (plan.audio) {
-    if (plan.audio.backend === "avfoundation") throw new Error("avfoundation audio needs the avfoundation video backend");
+  } else if (plan.audio && plan.systemAudio) {
+    if (plan.audio.backend === "avfoundation" || plan.systemAudio.backend === "avfoundation") {
+      throw new Error("avfoundation audio needs the avfoundation video backend");
+    }
     args.push(...audioInputArgs(plan.audio));
-    audioMap = "1:a:0";
+    args.push(...audioInputArgs(plan.systemAudio));
+    filterComplex = audioMixFilter(plan.amixNormalize ?? true, plan.micGain ?? 1, plan.systemGain ?? 1);
+    audioMap = "[aout]";
+  } else {
+    const singleAudio = plan.audio ?? plan.systemAudio;
+    if (singleAudio) {
+      if (singleAudio.backend === "avfoundation") throw new Error("avfoundation audio needs the avfoundation video backend");
+      args.push(...audioInputArgs(singleAudio));
+      audioMap = "1:a:0";
+    }
   }
+  if (filterComplex) args.push("-filter_complex", filterComplex);
   args.push("-map", "0:v:0");
   if (audioMap) args.push("-map", audioMap);
   args.push("-vf", videoFilter(plan.video.backend));
-  args.push(...encoderArgs(plan.encoder, plan.fps));
+  args.push(...encoderArgs(plan.encoder, plan.fps, plan.quality));
   if (audioMap) args.push("-c:a", "aac", "-b:a", "128k", "-ac", "2");
   if (plan.maxSeconds !== undefined && plan.maxSeconds > 0) args.push("-t", String(plan.maxSeconds));
   // A still screen compresses to almost nothing, so without flushing the

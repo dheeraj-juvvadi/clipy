@@ -36,6 +36,7 @@ export { extractAudio, NoAudioTrackError } from "./audio.js";
 export { defaultModelDir, downloadModel, LOCAL_MODELS, modelStatus, ChecksumError, DownloadTooLargeError, ModelWriteError, type LocalModel, type ModelFile } from "./models.js";
 export { ModelNotInstalledError, resolveThreads } from "./local.js";
 export { ProviderError } from "./providers/http.js";
+export { toSrt, toVtt } from "./subtitles.js";
 
 const DIARIZE_PROVIDERS = new Set(["deepgram", "assemblyai"]);
 
@@ -91,7 +92,7 @@ function wholeFileGap(totalMs: number, reason: string): TranscriptGap[] {
 function runEngine(input: AudioInput, config: Exclude<TranscriptionConfig, { kind: "none" }>, options: TranscribeOptions): Promise<EngineOutput> {
   switch (config.kind) {
     case "local":
-      return transcribeLocal(input, config.model, options.modelDir, options.speechEngine, options.threads);
+      return transcribeLocal(input, config.model, options.modelDir, options.speechEngine, options.threads, config.language);
     case "openai-compatible":
       return transcribeOpenAICompatible(input, config);
     case "deepgram":
